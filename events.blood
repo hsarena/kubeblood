@@ -1,0 +1,92 @@
+namespace kubeblood
+
+pub struct EventTab {
+    label: str
+    uid: str
+    cluster: bool
+    lines: Vec<str>
+    cursor: u64
+    pending: str
+    status: str
+}
+
+pub struct EventTarget {
+    generation: u64
+    uid: str
+    cluster: bool
+}
+
+priv fn command(context: str, scope: str, target: EventTarget) -> std.sys.Command {
+    let cmd = std.sys.command("kubectl")
+    cmd.args.push("--context=$context")
+    cmd.args.push("get")
+    cmd.args.push("events")
+    if target.cluster { cmd.args.push("--all-namespaces") }
+    else { cmd.args.push("--namespace=$scope") }
+    if !target.uid.is_empty() { cmd.args.push("--field-selector=involvedObject.uid=${target.uid}") }
+    cmd.args.push("--watch")
+    cmd.args.push("--no-headers")
+    cmd.args.push("-o=custom-columns=TIME:.lastTimestamp,NAMESPACE:.metadata.namespace,TYPE:.type,OBJECT:.involvedObject.name,REASON:.reason,MESSAGE:.message")
+    cmd
+}
+
+pub fn stream_events(context: str, scope: str, requests: std.sync.Channel<EventTarget>,
+    move out: std.sync.Sink<Message>, wake: terminal.Waker
+) needs { std.sys.Process, terminal.TermWakeSys } {
+    defer std.sync.Sink.release(move out)
+    while !requests.is_closed() {
+        let next: Option<EventTarget> = try requests.recv()
+        let .Some(target) = next else { return }
+        if target.generation == 0 { continue }
+        let cmd = command(context, scope, target)
+        let result: Option<bool> = try stream(cmd, requests, out, wake, target.generation, true)
+        let status = if result ?? false { "Stopped" } else { "Unavailable · check event permissions" }
+        if out.send(.EventEnd { generation: target.generation, status }).is_err() { return }
+        let _ = wake.wake()
+    }
+}
+
+pub fn add_events(mut tab: EventTab, text: str) {
+    tab.pending.push(text)
+    let parts = tab.pending.split("\n")
+    for i in 0..parts.len() - 1 {
+        if parts[i].len() > 16384 { continue }
+        if !parts[i].is_empty() { tab.lines.push(parts[i].clone()) }
+    }
+    tab.pending = parts[parts.len() - 1].clone()
+    if tab.pending.len() > 16384 { tab.pending = "" }
+    if tab.lines.len() > 500 {
+        let excess = tab.lines.len() - 500
+        tab.lines = tab.lines[excess..tab.lines.len()].to_vec()
+        tab.cursor = if tab.cursor > excess { tab.cursor - excess } else { 0 }
+    }
+}
+
+pub fn draw_events(tab: EventTab, mut v: tui.View<Message>) {
+    let size = v.height().to_u64() / 2
+    let start = if tab.cursor + 4 >= size { tab.cursor } else { 0 }
+    v.col(tui.Box { width: .Fill, height: .Fill, border: .Single }) { mut v =>
+        v.text_untrusted(" Events [${tab.label}]   ${tab.status}", .{ bold: true })
+        v.text(" LAST SEEN    NAMESPACE    TYPE    OBJECT    REASON    MESSAGE", .{ dim: true })
+        for i in start..tab.lines.len() {
+            if i - start + 4 >= size { break }
+            v.text_untrusted(tab.lines[i], .{ reverse: i == tab.cursor, width: .Fill })
+        }
+    }
+    v.col(tui.Box { width: .Fill, height: .Fill, border: .Single }) { mut v =>
+        v.text(" Event details", .{ bold: true })
+        if tab.cursor < tab.lines.len() {
+            v.text_untrusted(tab.lines[tab.cursor], .{ width: .Fill, wrap: true })
+        }
+    }
+}
+
+test "event requests preserve the selected scope" {
+    let pod = command("ctx", "demo", EventTarget { generation: 1, uid: "u", cluster: false })
+    let ns = command("ctx", "demo", EventTarget { generation: 2, uid: "", cluster: false })
+    let cluster = command("ctx", "demo", EventTarget { generation: 3, uid: "", cluster: true })
+    assert pod.args[4] == "--field-selector=involvedObject.uid=u"
+    assert ns.args[3] == "--namespace=demo"
+    assert ns.args[4] == "--watch"
+    assert cluster.args[3] == "--all-namespaces"
+}

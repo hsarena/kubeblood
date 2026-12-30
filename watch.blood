@@ -1,0 +1,66 @@
+namespace kubeblood
+
+// The watch only invalidates the inventory. Relisting coalesces bursts and
+// avoids applying a partial event or a stale resource version to the UI.
+priv fn changed(context: str, scope: str, version: str, stop: std.sync.Channel<bool>) -> bool
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    if version.is_empty() || version.len() > 64 { return false }
+    for i in 0..version.len() {
+        if !std.text.is_ascii_digit(version.byte(i)) { return false }
+    }
+    let cmd = std.sys.command("kubectl")
+    cmd.args.push("--context=$context")
+    cmd.args.push("get")
+    cmd.args.push("--raw=/api/v1/namespaces/$scope/pods?watch=true&resourceVersion=$version&timeoutSeconds=60")
+    cmd.timeout_ns = 65000000000
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Null
+    let child = std.sys.spawn_io(cmd, opts)?
+    defer child.abort()
+    child.close_stdin()
+    let bytes = std.bytes.Bytes.new()
+    let started = std.sys.Clock.now()
+    while !stop.is_closed() && std.sys.Clock.now() - started < 65000000000 {
+        let n = try { child.read_stdout_within(mut bytes, 200000000)? } catch {
+            std.sys.IoError{kind: .TimedOut, ..} => { continue }
+            _ => ?
+        }
+        return n > 0
+    }
+    false
+}
+
+pub fn watch_pods(context: str, scope: str, initial_version: str, stop: std.sync.Channel<bool>,
+    move out: std.sync.Sink<Message>, wake: terminal.Waker
+) needs { std.sys.Process, std.sys.Clock, terminal.TermWakeSys } {
+    defer std.sync.Sink.release(move out)
+    let version = initial_version.clone()
+    while !stop.is_closed() {
+        let changed_now: Option<bool> = try changed(context, scope, version, stop)
+        let _ = stop.recv_timeout(if changed_now ?? false { 300000000 } else { 15000000000 })
+        if stop.is_closed() { return }
+        let list: Option<Inventory> = try { parse_inventory(inventory(context, scope)?, scope)? }
+        let message = if list is .Some(next) {
+            version = next.version.clone()
+            Message.Refresh { rows: next.rows.clone(), version: version.clone(), now: std.sys.Clock.wall() }
+        } else { Message.RefreshFailed }
+        if out.send(move message).is_err() { return }
+        let _ = wake.wake()
+    }
+}
+
+pub fn poll_metrics(context: str, scope: str, stop: std.sync.Channel<bool>,
+    move out: std.sync.Sink<Message>, wake: terminal.Waker
+) needs { std.sys.Process, std.sys.Clock, terminal.TermWakeSys } {
+    defer std.sync.Sink.release(move out)
+    while !stop.is_closed() {
+        let started = std.sys.Clock.now()
+        let raw = load_metrics(context, scope)
+        let samples: Option<Map<str, Sample>> = try index_samples(raw ?? "", scope)
+        let outcome = if raw.is_none() { "unavailable" } else if samples.is_none() { "invalid" } else { "ok" }
+        let elapsed_ms = (std.sys.Clock.now() - started) / 1000000
+        if out.send(.Metrics { samples: samples ?? Map.new<str, Sample>(), now: std.sys.Clock.wall(), outcome, elapsed_ms }).is_err() { return }
+        let _ = wake.wake()
+        let _ = stop.recv_timeout(15000000000)
+    }
+}
