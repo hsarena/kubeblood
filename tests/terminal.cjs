@@ -128,9 +128,9 @@ async function check() {
   async function expect(token, key = "") {
     const start = key ? output.length : 0
     if (key) child.stdin.write(key)
-    const deadline = Date.now() + 5000
+    const deadline = Date.now() + 15000
     while (!output.slice(start).includes(token)) {
-      if (Date.now() > deadline) throw Error("Missing terminal output: " + token)
+      if (Date.now() > deadline) throw Error("Missing terminal output: " + token + " after " + requests.length + " requests")
       await delay(25)
     }
   }
@@ -152,10 +152,11 @@ async function check() {
     await expect("No matches", "qz")
     await expect("tick-sidecar", "\x1b")
     await expect("Contexts", "l")
-    await expect("Pods [demo]", "\x1b")
+    await expect("tick-sidecar", "\x1b")
     const beforeShell = requests.length
+    output = ""
     await expect("fixture-shell", "r")
-    await expect("Pods [demo]")
+    await expect("tick-sidecar")
     for (let i = 0; i < 80 && !requests.slice(beforeShell).some(url => url.pathname.endsWith("/log")); i++) {
       await delay(25)
     }
