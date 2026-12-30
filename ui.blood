@@ -1,0 +1,382 @@
+namespace kubeblood
+
+pub struct Target {
+    generation: u64
+    events: bool
+    uid: str
+    pod: str
+    container: str
+}
+
+pub enum Message {
+    Log { generation: u64, text: str }
+    End { generation: u64 }
+    Refresh { rows: Vec<Row> }
+    RefreshFailed
+}
+
+priv struct State {
+    scope: str
+    context: str
+    rows: Vec<Row>
+    cursor: u64
+    opened: Option<u64>
+    generation: u64
+    memory: bool
+    logs: Vec<str>
+    pending: str
+    ended: bool
+    events: bool
+    shell: bool
+    picker: Option<bool>
+    options: Vec<str>
+    choice: u64
+    history: Vec<Reading>
+    back: u64
+    notice: str
+}
+
+priv fn draw(s: State, mut v: tui.View<Message>) {
+    if s.picker is .Some(namespaces) {
+        v.col(tui.Box { width: .Fill, height: .Fill, border: .Single }) { mut v =>
+            v.text(if namespaces { " Namespaces " } else { " Contexts " }, .{ bold: true })
+            v.text(" ↑↓ Select    Enter Connect    Esc Cancel", .{ dim: true })
+            v.scroll("choices", tui.Scroll { width: .Fill, height: .Fill, offset_y: if s.choice + 5 >= v.height().to_u64() { s.choice.to_u32() } else { 0 } }) { mut v =>
+                for i in 0..s.options.len() {
+                    v.text_untrusted(s.options[i], .{ reverse: i == s.choice, width: .Fill })
+                }
+            }
+        }
+        return
+    }
+    let visible = v.height().to_u64() / 2
+    let pod_start: u64 = 0
+    let before: u64 = 0
+    for i in 0..s.cursor {
+        if i > 0 && s.rows[i - 1].pod == s.rows[i].pod { continue }
+        before += 1
+    }
+    if before + 4 >= visible { pod_start = s.cursor }
+    let log_end = s.logs.len() - s.back
+    let log_start = log_end
+    let width = v.width().to_u64()
+    let used: u64 = 4
+    while log_start > 0 && width > 4 && used < visible {
+        let line = s.logs[log_start - 1]
+        used += 1 + line.len() / (width - 4)
+        log_start -= 1
+    }
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        v.text(" 1:Pods  ↑↓ Select  Enter Open  N Namespace  L Context  M Memory  C CPU  E Events  R Shell  Q Quit", .{ reverse: true, width: .Fill })
+        v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            v.col(tui.Box { width: .Fill, height: .Fill, border: .Single }) { mut v =>
+                v.text(" Pods [${s.scope}]", .{ bold: true })
+                v.text(" NAME   STATUS", .{ dim: true })
+                if s.rows.len() == 0 { v.text(" No pods") }
+                v.scroll("pods", tui.Scroll { width: .Fill, height: .Fill, offset_y: 0 }) { mut v =>
+                    for i in pod_start..s.rows.len() {
+                        let row = s.rows[i]
+                        if i > 0 && s.rows[i - 1].pod == row.pod { continue }
+                        v.text(" ${row.pod}   ${row.phase}", .{ width: .Fill, reverse: i == s.cursor })
+                    }
+                }
+            }
+            v.col(tui.Box { width: .Fill, height: .Fill, border: .Single }) { mut v =>
+                v.text(" Resources", .{ bold: true })
+                v.text(if s.memory { " M:Memory    C:CPU " } else { " C:CPU    M:Memory " }, .{ reverse: true, width: .Fill })
+                if s.opened is .Some(i) {
+                    let row = s.rows[i]
+                    v.text(" ${row.pod} / ${row.container}", .{ bold: true })
+                    if row.reading is .Some(sample) {
+                        let value = if s.memory { sample.memory.clone() } else { sample.cpu.clone() }
+                        v.text(" $value", .{ bold: true })
+                        v.text(" ${chart(s.history, s.memory)}", .{ bold: true })
+                        v.text(" Sample  ${sample.timestamp}", .{ dim: true })
+                        v.text(" Window  ${sample.window}", .{ dim: true })
+                    } else { v.text(" Metrics unavailable") }
+                } else { v.text(" Select a pod and press Enter") }
+            }
+        }
+        v.col(tui.Box { width: .Fill, height: .Fill, border: .Single }) { mut v =>
+            if s.opened is .Some(i) {
+                let row = s.rows[i]
+                let status = if s.back > 0 { "Paused · End resumes" } else if s.ended { "Stopped" } else { "Following" }
+                v.text(if s.events { " Events [${row.pod}]" } else { " Logs [${row.container}]  $status" }, .{ bold: true })
+                v.scroll("logs", tui.Scroll { width: .Fill, height: .Fill, offset_y: 0 }) { mut v =>
+                    for line in s.logs[log_start..log_end] { v.text_untrusted(line, .{ width: .Fill, wrap: true }) }
+                    if s.back == 0 { v.text_untrusted(s.pending, .{ width: .Fill, wrap: true }) }
+                }
+            } else { v.text(" Logs", .{ bold: true }) }
+        }
+        v.text_untrusted(" ${s.context}   ${s.notice}", .{ reverse: true, width: .Fill })
+    }
+}
+
+priv fn select_next(mut s: State, forward: bool) {
+    if s.rows.len() == 0 { return }
+    let old = s.rows[s.cursor].pod
+    if forward {
+        let i = s.cursor + 1
+        while i < s.rows.len() && s.rows[i].pod == old { i += 1 }
+        if i < s.rows.len() { s.cursor = i }
+    } else if s.cursor > 0 {
+        s.cursor -= 1
+        while s.cursor > 0 && s.rows[s.cursor - 1].pod == s.rows[s.cursor].pod { s.cursor -= 1 }
+    }
+}
+
+priv fn open_pod(mut s: State, requests: std.sync.Sink<Target>, events: bool) {
+    if s.rows.len() == 0 { return }
+    let i = s.cursor
+    if s.opened is .Some(previous) {
+        if events && s.rows[previous].pod == s.rows[s.cursor].pod { i = previous }
+        if !events && !s.events && previous + 1 < s.rows.len() && s.rows[previous + 1].pod == s.rows[i].pod {
+            i = previous + 1
+        }
+    }
+    let row = s.rows[i]
+    s.generation += 1
+    s.events = events
+    s.notice = ""
+    s.opened = .Some(i)
+    s.history = Vec.new()
+    if row.reading is .Some(sample) { s.history.push(sample.clone()) }
+    s.back = 0
+    s.logs = Vec.new()
+    s.pending = ""
+    s.ended = false
+    let _ = requests.send(Target { generation: s.generation, events, uid: row.uid.clone(), pod: row.pod.clone(), container: row.container.clone() })
+}
+
+priv fn on_key(mut s: State, ev: terminal.Event, requests: std.sync.Sink<Target>) -> tui.Action {
+    if tui.matches_chord(tui.chord('q', 0), ev) { return .Quit }
+    if s.picker.is_some() {
+        if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) { s.picker = .None }
+        else if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) && s.choice + 1 < s.options.len() { s.choice += 1 }
+        else if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) && s.choice > 0 { s.choice -= 1 }
+        else if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) { return .Quit }
+        else { return .None }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('n', 0), ev) || tui.matches_chord(tui.chord('l', 0), ev) {
+        s.picker = .Some(tui.matches_chord(tui.chord('n', 0), ev))
+        s.options = Vec.new()
+        return .Quit
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, 0), ev) {
+        s.back = std.num.min(s.back + 8, s.logs.len())
+        if s.back >= s.logs.len() && s.logs.len() > 0 { s.back = s.logs.len() - 1 }
+    }
+    else if tui.matches_chord(tui.chord(terminal.KEY_PAGE_DOWN, 0), ev) {
+        s.back = if s.back > 8 { s.back - 8 } else { 0 }
+    }
+    else if tui.matches_chord(tui.chord(terminal.KEY_END, 0), ev) { s.back = 0 }
+    else if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) { select_next(mut s, true) }
+    else if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) { select_next(mut s, false) }
+    else if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) { open_pod(mut s, requests, false) }
+    else if tui.matches_chord(tui.chord('e', 0), ev) { open_pod(mut s, requests, true) }
+    else if tui.matches_chord(tui.chord('r', 0), ev) && s.opened.is_some() {
+        s.shell = true
+        return .Quit
+    }
+    else if tui.matches_chord(tui.chord('m', 0), ev) { s.memory = true }
+    else if tui.matches_chord(tui.chord('c', 0), ev) { s.memory = false }
+    else { return .None }
+    .Redraw
+}
+
+priv fn find_row(rows: Vec<Row>, old: Row) -> Option<u64> {
+    for i in 0..rows.len() {
+        if rows[i].uid == old.uid && rows[i].pod == old.pod && rows[i].container == old.container {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn refresh(mut s: State, move rows: Vec<Row>, requests: std.sync.Sink<Target>) {
+    if s.rows.len() > 0 { s.cursor = find_row(rows, s.rows[s.cursor]) ?? 0 }
+    if s.opened is .Some(i) {
+        s.opened = find_row(rows, s.rows[i])
+        if s.opened.is_none() {
+            s.generation += 1
+            s.back = 0
+            s.logs = Vec.new()
+            s.pending = ""
+            s.notice = "Selected container disappeared"
+            let _ = requests.send(Target { generation: s.generation, events: false, uid: "", pod: "", container: "" })
+        }
+    }
+    s.rows = move rows
+    if s.opened is .Some(i) {
+        if s.rows[i].reading is .Some(sample) {
+            if s.history.len() == 0 || s.history[s.history.len() - 1].timestamp != sample.timestamp {
+                s.history.push(sample.clone())
+                if s.history.len() > 20 { let _ = s.history.try_remove(0) }
+            }
+        }
+    }
+}
+
+priv fn update(mut s: State, move msg: Message, requests: std.sync.Sink<Target>) -> tui.Action {
+    match msg {
+        .Refresh { rows } => {
+            if s.notice == "Refresh failed. Showing previous data." { s.notice = "" }
+            refresh(mut s, move rows, requests)
+        }
+        .RefreshFailed => { s.notice = "Refresh failed. Showing previous data." }
+        .Log { generation, text } => {
+            if generation != s.generation { return .None }
+            s.pending.push(text)
+            let parts = s.pending.split("\n")
+            for i in 0..parts.len() - 1 {
+                if parts[i].len() > 16384 { s.logs.push("[Long line truncated]") }
+                else { s.logs.push(parts[i].clone()) }
+            }
+            if s.back > 0 { s.back = std.num.min(s.back + parts.len() - 1, 499) }
+            s.pending = parts[parts.len() - 1].clone()
+            if s.logs.len() > 500 { s.logs = s.logs[s.logs.len() - 500..s.logs.len()].to_vec() }
+            if s.pending.len() > 16384 { s.pending = "[Long line truncated]" }
+        }
+        .End { generation } => {
+            if generation != s.generation { return .None }
+            s.ended = true
+        }
+    }
+    .Redraw
+}
+
+priv fn poll(context: str, scope: str, stop: std.sync.Channel<bool>, move out: std.sync.Sink<Message>, wake: terminal.Waker)
+    needs { std.sys.Process, terminal.TermWakeSys } {
+    defer std.sync.Sink.release(move out)
+    while !stop.is_closed() {
+        let _ = stop.recv_timeout(15000000000)
+        if stop.is_closed() { return }
+        let result: Option<Vec<Row>> = try fetch_rows(context, scope)
+        let msg = if result is .Some(rows) { Message.Refresh { rows } } else { Message.RefreshFailed }
+        if out.send(move msg).is_err() { return }
+        let _ = wake.wake()
+    }
+}
+
+priv fn shell(context: str, scope: str, row: Row) -> bool needs { std.sys.Process } {
+    let current: Option<Vec<Row>> = try fetch_rows(context, scope)
+    let .Some(rows) = current else { return false }
+    if row.uid.is_empty() || find_row(rows, row).is_none() { return false }
+    let args = Vec.new<std.bytes.Bytes>()
+    for word in ["kubectl", "--context=$context", "--namespace=$scope", "exec", "-it",
+                 "--container=${row.container}", row.pod.clone(), "--", "/bin/sh"] {
+        let bytes = std.bytes.of_str(word)
+        args.push(std.bytes.Bytes.from_vec(move bytes))
+    }
+    let cmd = std.sys.RawCommand.new(move args)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Inherit
+    options.stdout = .Inherit
+    options.stderr = .Inherit
+    options.own_group = false
+    let result = try std.sys.run_raw_inherit(cmd, options)
+    result is .Ok(.Code { code: 0 })
+}
+
+priv fn session(mut state: State) -> i32 needs { std.sys.Env, std.sys.Process, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } {
+    let config = tui.RunConfig { title: "Kubeblood" }
+    let rt = tui.Runtime.new<Message>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Message>(32)
+    defer std.sync.Channel.release(move inbox)
+    let requests = std.sync.Channel.new<Target>(16)
+    defer std.sync.Channel.release(move requests)
+    let sink = requests.sink()
+    defer std.sync.Sink.release(move sink)
+    let waker = wake.waker()
+    let stop = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move stop)
+    let context = state.context.clone()
+    let scope = state.scope.clone()
+    scope {
+        let refresh_worker = fork { poll(context, scope, stop, inbox.sink(), waker) }
+        let worker = fork { stream_logs(context, scope, requests, inbox.sink(), waker) }
+        let result = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v => draw(s, mut v) },
+            { mut s, move msg => update(mut s, move msg, sink) },
+            { mut s, ev, _ => on_key(mut s, ev, sink) },
+        )
+        stop.close()
+        requests.close()
+        inbox.close()
+        worker.join_ok()
+        refresh_worker.join_ok()
+        result
+    }
+}
+
+priv fn initial(scope: str, context: str) -> State needs { std.sys.Process } fails { std.sys.Nonzero, std.sys.IoError, std.json.Bad } {
+    let rows = fetch_rows(context, scope)?
+    State {
+        scope: scope.clone(), context: context.clone(), rows: move rows,
+        cursor: 0, opened: .None, generation: 0, memory: false,
+        logs: Vec.new(), pending: "", ended: false, events: false, shell: false, notice: "",
+        picker: .None, options: Vec.new(), choice: 0, history: Vec.new(), back: 0
+    }
+}
+
+pub fn launch(scope: str, context: str) -> u8 needs { std.sys.Env, std.sys.Process, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } fails { std.sys.Nonzero, std.sys.IoError, std.json.Bad } {
+    let state = initial(scope, context)?
+    loop {
+        if session(mut state) != 0 { return 1 }
+        state.ended = true
+        if state.shell {
+            state.shell = false
+            if state.opened is .Some(i) {
+                state.notice = ""
+                if !shell(state.context, state.scope, state.rows[i]) {
+                    state.notice = "Shell failed. Check exec permission and /bin/sh."
+                }
+            }
+        } else if state.picker is .Some(namespaces) {
+            if state.options.len() == 0 {
+                let options: Option<Vec<str>> = try choices(state.context, namespaces)
+                state.options = options ?? Vec.new()
+                state.choice = 0
+                if state.options.len() == 0 {
+                    state.notice = "Unable to list choices. Check permissions."
+                    state.picker = .None
+                }
+            } else {
+                let selected = state.options[state.choice]
+                let next_scope = if namespaces { selected.clone() } else { "default" }
+                let next_context = if namespaces { state.context.clone() } else { selected.clone() }
+                let next: Option<State> = try initial(next_scope, next_context)
+                if next is .Some(fresh) { state = fresh }
+                else {
+                    state.picker = .None
+                    state.notice = "Cannot connect to selection."
+                }
+            }
+        } else { return 0 }
+    }
+}
+
+test "late log messages cannot leak into a new selection" {
+    let channel = std.sync.Channel.new<Target>(2)
+    defer std.sync.Channel.release(move channel)
+    let sink = channel.sink()
+    defer std.sync.Sink.release(move sink)
+    let state = State {
+        scope: "demo", context: "test", rows: Vec.new(), cursor: 0, opened: .None,
+        generation: 2, memory: false, logs: Vec.new(), pending: "", ended: false,
+        events: false, shell: false, notice: "", picker: .None, options: Vec.new(),
+        choice: 0, history: Vec.new(), back: 0
+    }
+    let _ = update(mut state, .Log { generation: 1, text: "old\n" }, sink)
+    let _ = update(mut state, .End { generation: 1 }, sink)
+    assert !state.ended
+    assert state.logs.len() == 0
+    let _ = update(mut state, .Log { generation: 2, text: "new" }, sink)
+    let _ = update(mut state, .Log { generation: 2, text: " line\n" }, sink)
+    assert state.logs.len() == 1
+    assert state.logs[0] == "new line"
+}

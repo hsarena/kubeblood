@@ -1,0 +1,58 @@
+namespace kubeblood
+
+priv fn follow(context: str, scope: str, target: Target,
+    requests: std.sync.Channel<Target>, out: std.sync.Sink<Message>, wake: terminal.Waker
+) needs { std.sys.Process, terminal.TermWakeSys } fails { std.sys.IoError } {
+    let cmd = std.sys.command("kubectl")
+    cmd.args.push("--context=$context")
+    cmd.args.push("--namespace=$scope")
+    if target.events {
+        cmd.args.push("get")
+        cmd.args.push("events")
+        cmd.args.push("--field-selector=involvedObject.uid=${target.uid}")
+        cmd.args.push("--request-timeout=8s")
+        cmd.args.push("-o=custom-columns=TYPE:.type,REASON:.reason,MESSAGE:.message")
+    } else {
+        cmd.args.push("logs")
+        cmd.args.push("--follow")
+        cmd.args.push("--tail=200")
+        cmd.args.push("--container=${target.container}")
+        cmd.args.push(target.pod.clone())
+    }
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .MergeStdout
+    let child = std.sys.spawn_io(cmd, options)?
+    defer child.abort()
+    child.close_stdin()
+    let buffer = std.bytes.Bytes.new()
+    while !requests.is_closed() && requests.len() == 0 {
+        let n = try { child.read_stdout_within(mut buffer, 100000000)? } catch {
+            std.sys.IoError{kind: .TimedOut, ..} => { continue }
+            std.sys.IoError{..} => { return }
+        }
+        if n == 0 { return }
+        let text = std.text.from_utf8_lossy(buffer)
+        buffer.clear()
+        if out.send(.Log { generation: target.generation, text }).is_err() { return }
+        let _ = wake.wake()
+    }
+}
+
+pub fn stream_logs(context: str, scope: str, requests: std.sync.Channel<Target>,
+    move out: std.sync.Sink<Message>, wake: terminal.Waker
+) needs { std.sys.Process, terminal.TermWakeSys } {
+    defer std.sync.Sink.release(move out)
+    while !requests.is_closed() {
+        let next: Option<Target> = try requests.recv()
+        let .Some(target) = next else { return }
+        let generation = target.generation
+        if target.pod.is_empty() { continue }
+        try { follow(context, scope, target, requests, out, wake)? } catch {
+            std.sys.IoError{..} => {
+                let _ = out.send(.Log { generation, text: "Unable to start kubectl." })
+            }
+        }
+        if out.send(.End { generation }).is_err() { return }
+        let _ = wake.wake()
+    }
+}
