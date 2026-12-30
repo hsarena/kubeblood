@@ -1,0 +1,31 @@
+name: Verify
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  blood:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Fetch and verify Blood
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.0.27 -R anomalyco/blood -p blood-0.0.27-linux-x86_64.tar.gz -D "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"
+          echo "cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a  blood-0.0.27-linux-x86_64.tar.gz" | sha256sum -c -
+          mkdir blood-toolchain
+          tar -xzf blood-0.0.27-linux-x86_64.tar.gz -C blood-toolchain
+          echo "$RUNNER_TEMP/blood-toolchain" >> "$GITHUB_PATH"
+      - name: Check and build
+        run: |
+          blood pkg fetch
+          blood check
+          blood lint
+          blood test
+          blood build
+      - name: Exercise the terminal with a loopback API
+        run: node tests/terminal.cjs
