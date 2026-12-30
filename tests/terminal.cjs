@@ -37,7 +37,11 @@ const server = http.createServer((request, response) => {
   const send = value => response.end(JSON.stringify(value))
 
   if (route === "/api/v1/namespaces") {
-    return send({ kind: "NamespaceList", apiVersion: "v1", items: [{ metadata: { name: "demo" } }, { metadata: { name: "test-q" } }] })
+    response.statusCode = 403
+    return send({ kind: "Status", apiVersion: "v1", status: "Failure", reason: "Forbidden", code: 403 })
+  }
+  if (route === "/apis/project.openshift.io/v1/projects") {
+    return send({ kind: "ProjectList", items: [{ metadata: { name: "demo" } }, { metadata: { name: "test-q" } }] })
   }
   if (route.endsWith("/events")) {
     const event = {
@@ -59,7 +63,21 @@ const server = http.createServer((request, response) => {
     return
   }
   if (route.endsWith("/pods/web")) return send(pod)
-  if (route.startsWith("/apis/metrics")) return send(metrics)
+  if (route.startsWith("/apis/metrics")) {
+    if (requests.filter(url => url.pathname === route).length > 1) {
+      metrics.items[0].timestamp = "2026-12-30T00:00:15Z"
+      metrics.items[0].containers[0].usage = { cpu: "250m", memory: "22Mi" }
+    }
+    return send(metrics)
+  }
+  if (route === "/api/v1/namespaces/denied/pods") {
+    response.statusCode = 403
+    return send({ kind: "Status", apiVersion: "v1", status: "Failure", reason: "Forbidden", code: 403 })
+  }
+  if (route === "/api/v1/namespaces/test-q/pods") {
+    if (url.searchParams.has("watch")) return stream(response)
+    return send({ metadata: version, items: [{ ...pod, metadata: { ...metadata, namespace: "test-q", name: "worker", uid: "worker-uid" } }] })
+  }
   if (route === "/api/v1/namespaces/demo/pods") {
     if (url.searchParams.has("watch")) return stream(response)
     return send({ metadata: version, items: [pod] })
@@ -87,11 +105,19 @@ server.on("upgrade", (request, socket) => {
     "HTTP/1.1 101 Switching Protocols", "Connection: Upgrade", "Upgrade: websocket",
     "Sec-WebSocket-Protocol: v5.channel.k8s.io", "Sec-WebSocket-Accept: " + accept, "", ""
   ].join("\r\n"))
-  for (const payload of ["\x01fixture-shell\r\n", "\x03" + JSON.stringify({ status: "Success" })]) {
+  function sendFrame(payload) {
     const data = Buffer.from(payload)
     socket.write(Buffer.concat([Buffer.from([130, data.length]), data]))
   }
-  socket.end(Buffer.from([136, 2, 3, 232]))
+  sendFrame("\x01fixture-shell\r\n")
+  socket.on("data", chunk => {
+    // The first masked WebSocket frame can carry the initial terminal size.
+    // Wait for stdin (channel zero) before completing the synthetic exec.
+    if (chunk.length < 7 || socket.writableEnded || (chunk[6] ^ chunk[2]) !== 0) return
+    sendFrame("\x01input-received\r\n")
+    sendFrame("\x03" + JSON.stringify({ status: "Success" }))
+    socket.end(Buffer.from([136, 2, 3, 232]))
+  })
 })
 
 const terminal = `import os,pty,sys,termios,fcntl,struct,select
@@ -125,21 +151,26 @@ async function check() {
   child.stdout.on("data", chunk => { output += chunk })
   child.stderr.on("data", chunk => { output += chunk })
 
-  async function expect(token, key = "") {
+  async function expect(token, key = "", timeout = 12000) {
     const start = key ? output.length : 0
     if (key) child.stdin.write(key)
-    const deadline = Date.now() + 15000
+    const deadline = Date.now() + timeout
     while (!output.slice(start).includes(token)) {
-      if (Date.now() > deadline) throw Error("Missing terminal output: " + token + " after " + requests.length + " requests")
+      if (child.exitCode !== null || Date.now() > deadline) {
+        const last = output.slice(-240).replace(/\x1b\[[0-9;?<>:]*[a-zA-Z]/g, "")
+        throw Error(`Missing ${token} after ${requests.length} fixture requests. Exit ${child.exitCode}. Last output: ${last}`)
+      }
       await delay(25)
     }
   }
 
   try {
-    await expect("Pods [demo]")
+    await expect("Pods [demo]", "", 25000)
     await expect("123456n", "\r")
     await expect("tick-app")
     await expect("4Mi", "m")
+    await expect("●", "", 25000)
+    assert.ok(requests.filter(url => url.pathname.startsWith("/apis/metrics")).length >= 2)
     await expect("tick-sidecar", "\r")
     await expect("Events [web]", "e")
     await expect("test-event")
@@ -148,19 +179,38 @@ async function check() {
     await expect("Pods [demo]", "\x1b")
     await expect("Events [cluster]", "\x05")
     await expect("Pods [demo]", "\x1b")
+    const pickerStart = output.length
     await expect("Namespaces", "n")
+    await expect("test-q")
+    const modal = output.slice(pickerStart)
+    assert.match(modal, /\x1b\[\d+;\d+H/, "Picker should be positioned inside the dashboard")
+    assert.ok(!modal.includes("\x1b[2J"))
     await expect("No matches", "qz")
     await expect("tick-sidecar", "\x1b")
     await expect("Contexts", "l")
     await expect("tick-sidecar", "\x1b")
     const beforeShell = requests.length
     output = ""
-    await expect("fixture-shell", "r")
+    await expect("Shell [demo/web/sidecar]", "r")
+    await expect("fixture-shell")
+    await expect("input-received", "echo test\r")
     await expect("tick-sidecar")
-    for (let i = 0; i < 80 && !requests.slice(beforeShell).some(url => url.pathname.endsWith("/log")); i++) {
-      await delay(25)
-    }
-    assert.ok(requests.slice(beforeShell).some(url => url.searchParams.get("container") === "sidecar"))
+    assert.ok(!requests.slice(beforeShell).some(url => url.pathname.endsWith("/log")))
+    assert.ok(requests.some(url => url.pathname === "/apis/project.openshift.io/v1/projects"))
+    await expect("Namespaces", "n")
+    await expect("test-q")
+    child.stdin.write("q")
+    await delay(120)
+    const switchStart = output.length
+    await expect("test-q]", "\r")
+    assert.ok(!output.slice(switchStart).includes("\x1b[?1049l"), "Namespace selection must keep the alternate screen open")
+    assert.ok(!output.slice(switchStart).includes("\x1b[2J"), "Namespace selection must not clear the screen")
+    await expect("Namespaces", "n")
+    await expect("test-q")
+    await expect("No matches", "denied")
+    await expect("Cannot list pods", "\r")
+    child.stdin.write("\x1b")
+    await delay(120)
     child.stdin.write("q")
     assert.equal(await Promise.race([finished, delay(5000, -1)]), 0)
     assert.ok(requests.some(url => url.searchParams.get("resourceVersion") === "21"))
