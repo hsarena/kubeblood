@@ -1,0 +1,159 @@
+namespace kubeblood
+
+pub enum ShellInput {
+    Start { context: str, scope: str, row: Row, size: pty.WinSize }
+    Key { key: vt.KeyEvent }
+    Paste { text: str }
+    Resize { size: pty.WinSize }
+    Stop
+}
+
+pub fn shell_size(cols: u32, rows: u32) -> pty.WinSize {
+    let width = std.num.clamp(cols, 10, 512)
+    let height = std.num.clamp(rows, 6, 200)
+    pty.WinSize { rows: (height - 4).to_u16(), cols: (width - 2).to_u16() }
+}
+
+priv fn key_event(code: u32, mods: u8) -> vt.KeyEvent {
+    let key = match code {
+        k if k == terminal.KEY_ENTER => vt.Key.Enter
+        k if k == terminal.KEY_BACKSPACE => vt.Key.Backspace
+        k if k == terminal.KEY_TAB => vt.Key.Tab
+        k if k == terminal.KEY_ESCAPE => vt.Key.Escape
+        k if k == terminal.KEY_LEFT => vt.Key.Left
+        k if k == terminal.KEY_RIGHT => vt.Key.Right
+        k if k == terminal.KEY_UP => vt.Key.Up
+        k if k == terminal.KEY_DOWN => vt.Key.Down
+        k if k == terminal.KEY_HOME => vt.Key.Home
+        k if k == terminal.KEY_END => vt.Key.End
+        k if k == terminal.KEY_DELETE => vt.Key.Delete
+        k if k == terminal.KEY_INSERT => vt.Key.Insert
+        k if k == terminal.KEY_PAGE_UP => vt.Key.PageUp
+        k if k == terminal.KEY_PAGE_DOWN => vt.Key.PageDown
+        _ => vt.Key.Char(code)
+    }
+    vt.KeyEvent {
+        key
+        mods: vt.KeyMods {
+            ctrl: mods & terminal.MOD_CTRL != 0
+            alt: mods & terminal.MOD_ALT != 0
+            shift: mods & terminal.MOD_SHIFT != 0
+        }
+    }
+}
+
+pub fn shell_input(ev: terminal.Event, data: [u8]) -> Option<ShellInput> {
+    if tui.matches_chord(tui.chord('z', terminal.MOD_CTRL), ev) { return .Some(.Stop) }
+    if ev is .Key { code, mods, kind, .. } {
+        if kind == terminal.KEY_RELEASE { return .None }
+        return .Some(.Key { key: key_event(code, mods) })
+    }
+    if ev is .Resize { cols, rows, .. } { return .Some(.Resize { size: shell_size(cols, rows) }) }
+    if ev is .Paste { span } {
+        let start = span.off.to_u64()
+        let end = start + span.len.to_u64()
+        if end <= data.len() && span.len <= 65536 {
+            return .Some(.Paste { text: std.text.from_utf8_lossy(data[start..end]) })
+        }
+    }
+    .None
+}
+
+priv fn draw_frame(screen: vt.Terminal, out: std.sync.Sink<Message>, wake: terminal.Waker) -> bool
+    needs { terminal.TermWakeSys } {
+    let lines = screen.format_plain(0).split("\n")
+    let cursor = screen.cursor()
+    if cursor.visible && cursor.row < lines.len() {
+        let line = lines[cursor.row]
+        let offset: u64 = 0
+        let col: u64 = 0
+        while offset < line.len() && col < cursor.col {
+            offset += std.text.decode_char(line, offset).len
+            col += 1
+        }
+        let marked = line[0..offset].clone()
+        while col < cursor.col { marked.push(" "); col += 1 }
+        marked.push("▏")
+        marked.push(line[offset..line.len()])
+        lines[cursor.row] = marked
+    }
+    if out.send(.ShellFrame { lines }).is_err() { return false }
+    let _ = wake.wake()
+    true
+}
+
+priv fn interact(mut child: pty.Pty, initial: pty.WinSize, input: std.sync.Channel<ShellInput>,
+    out: std.sync.Sink<Message>, wake: terminal.Waker
+) needs { pty.PtySys, std.os.Libc, terminal.TermWakeSys } fails { std.sys.IoError } {
+    let screen = vt.Terminal.new(initial.rows.to_u64(), initial.cols.to_u64())
+    let buffer = std.bytes.Bytes.new()
+    let events = Vec.new<vt.Event>()
+    while !input.is_closed() {
+        for i in 0..32 {
+            let item = input.try_recv()
+            let .Ok(command) = item else { break }
+            match command {
+                .Stop => { return }
+                .Key { key } => { child.write_all(screen.encode_key(key, .Both))? }
+                .Paste { text } => { child.write_all(screen.encode_paste(text))? }
+                .Resize { size } => {
+                    child.resize(size)?
+                    screen.resize(size.rows.to_u64(), size.cols.to_u64())
+                    if !draw_frame(screen, out, wake) { return }
+                }
+                .Start { .. } => { continue }
+            }
+        }
+        let count = try { child.read_within(mut buffer, std.time.Duration { ns: 30000000 })? } catch {
+            std.sys.IoError{kind: .TimedOut, ..} => { continue }
+            _ => ?
+        }
+        if count == 0 {
+            let status = child.try_wait()
+            if status is .Some(.Exited(code)) {
+                if code != 0 { fail std.sys.io(.Invalid, "kubectl exec") }
+            }
+            return
+        }
+        screen.feed(buffer)
+        buffer.clear()
+        screen.drain_events(mut events)
+        for event in events {
+            if event is .Reply(reply) { child.write_all(reply)? }
+        }
+        if !draw_frame(screen, out, wake) { return }
+    }
+}
+
+priv fn run_shell(program: str, context: str, scope: str, row: Row, size: pty.WinSize,
+    input: std.sync.Channel<ShellInput>, out: std.sync.Sink<Message>, wake: terminal.Waker
+) needs { std.sys.Process, pty.PtySys, std.os.Libc, terminal.TermWakeSys }
+    fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+    let current = parse_inventory(inventory(context, scope)?, scope)?
+    let found = for target in current.rows {
+        if !row.uid.is_empty() && target.uid == row.uid && target.pod == row.pod && target.container == row.container {
+            break true
+        }
+    } else { false }
+    if !found || input.is_closed() { fail std.sys.io(.Invalid, "Pod changed") }
+    let args: Vec<str> = ["--context=$context", "--namespace=$scope", "exec", "-it",
+                 "--container=${row.container}", row.pod.clone(), "--", "/bin/sh"]
+    let child = pty.Pty.spawn(program, args, pty.SpawnOptions { size, env: .Overlay { set: [("TERM", "xterm-256color")] } })?
+    defer { let _ = child.kill_and_close() }
+    interact(mut child, size, input, out, wake)?
+}
+
+pub fn shell_worker(program: str, input: std.sync.Channel<ShellInput>,
+    move out: std.sync.Sink<Message>, wake: terminal.Waker
+) needs { std.sys.Process, pty.PtySys, std.os.Libc, terminal.TermWakeSys } {
+    defer std.sync.Sink.release(move out)
+    while !input.is_closed() {
+        let command: Option<ShellInput> = try input.recv()
+        let .Some(item) = command else { return }
+        if item is .Start { context, scope, row, size } {
+            let result: Option<()> = try run_shell(program, context, scope, row, size, input, out, wake)
+            if out.send(.ShellEnd { success: result.is_some() }).is_err() { return }
+            let _ = wake.wake()
+        }
+    }
+}

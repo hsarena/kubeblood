@@ -45,7 +45,7 @@ pub fn stream<T: std.Portable>(cmd: std.sys.Command, requests: std.sync.Channel<
     true
 }
 
-pub fn stream_logs(context: str, scope: str, requests: std.sync.Channel<Target>,
+pub fn stream_logs(requests: std.sync.Channel<Target>,
     move out: std.sync.Sink<Message>, wake: terminal.Waker
 ) needs { std.sys.Process, terminal.TermWakeSys } {
     defer std.sync.Sink.release(move out)
@@ -55,8 +55,8 @@ pub fn stream_logs(context: str, scope: str, requests: std.sync.Channel<Target>,
         let generation = target.generation
         if target.pod.is_empty() { continue }
         let cmd = std.sys.command("kubectl")
-        cmd.args.push("--context=$context")
-        cmd.args.push("--namespace=$scope")
+        cmd.args.push("--context=${target.context}")
+        cmd.args.push("--namespace=${target.scope}")
         cmd.args.push("logs")
         cmd.args.push("--follow")
         cmd.args.push("--tail=200")

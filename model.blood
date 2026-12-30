@@ -193,7 +193,7 @@ pub struct Inventory {
     version: str
 }
 
-pub fn snapshot(inventory: str, metrics: str, scope: str) -> Vec<Row> fails { std.json.Bad } {
+priv fn snapshot(inventory: str, metrics: str, scope: str) -> Vec<Row> fails { std.json.Bad } {
     let list = parse_inventory(inventory, scope)?
     let result = list.rows.clone()
     let samples: Option<Map<str, Sample>> = try index_samples(metrics, scope)

@@ -19,25 +19,65 @@ priv fn quantity(value: str) -> Option<f64> {
     .Some(result)
 }
 
-pub fn chart(history: Vec<Reading>, memory: bool) -> str {
+pub fn record_history(mut history: Map<str, Vec<Reading>>, rows: Vec<Row>) {
+    let next = Map.new<str, Vec<Reading>>()
+    for row in rows {
+        let key = "${row.uid}/${row.pod}/${row.container}"
+        let samples = history.get_cloned(key) ?? Vec.new<Reading>()
+        if row.reading is .Some(sample) {
+            if samples.len() == 0 || samples[samples.len() - 1].timestamp != sample.timestamp {
+                samples.push(sample.clone())
+                if samples.len() > 40 { let _ = samples.try_remove(0) }
+            }
+        }
+        next.insert(key, samples)
+    }
+    history = next
+}
+
+pub fn readings(history: Map<str, Vec<Reading>>, row: Row) -> Vec<Reading> {
+    history.get_cloned("${row.uid}/${row.pod}/${row.container}") ?? Vec.new<Reading>()
+}
+
+priv fn amount(sample: Reading, memory: bool) -> Option<f64> {
+    let value = if memory { sample.memory.clone() } else { sample.cpu.clone() }
+    let .Some(raw) = quantity(value) else { return .None }
+    .Some(if memory { raw / 1048576.0 } else { raw * 1000.0 })
+}
+
+pub fn graph(history: Vec<Reading>, memory: bool, width: u64, height: u64) -> Vec<str> {
+    let lines = Vec.new<str>()
+    if width < 10 || height < 2 { return lines }
+    let count = std.num.min(history.len(), (width - 9) / 2)
+    if count < 2 { return lines }
     let values = Vec.new<Option<f64>>()
-    let maximum: f64 = 0.0
-    for sample in history {
-        let amount = quantity(if memory { sample.memory.clone() } else { sample.cpu.clone() })
-        values.push(amount)
-        if amount is .Some(value) {
-            if value > maximum { maximum = value }
+    let peak: f64 = 0.0
+    for i in history.len() - count..history.len() {
+        let sample = amount(history[i], memory)
+        values.push(sample)
+        if sample is .Some(value) {
+            if value > peak { peak = value }
         }
     }
-    let bars = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
-    let graph = ""
-    for amount in values {
-        if amount is .Some(value) {
-            let level: u64 = if maximum > 0.0 { (value / maximum * 7.0).to_u64() } else { 0 }
-            graph.push(bars[level])
-        } else { graph.push(" ") }
+    let scale = if peak <= 1.0 { 1.0 } else { (peak.to_u64() + 1).to_f64() }
+    for y in 0..height {
+        let axis = (scale * (height - 1 - y).to_f64() / (height - 1).to_f64()).to_u64()
+        let label = "$axis"
+        let line = ""
+        if label.len() < 7 {
+            for i in 0..7 - label.len() { line.push(" ") }
+        }
+        line.push(label)
+        line.push(" │")
+        for sample in values {
+            if sample is .Some(value) {
+                let level = (value / scale * (height - 1).to_f64() + 0.5).to_u64()
+                line.push(if level == height - 1 - y { "● " } else { "  " })
+            } else { line.push("  ") }
+        }
+        lines.push(line)
     }
-    graph
+    lines
 }
 
 test "chart normalizes units and preserves missing samples" {
@@ -46,6 +86,24 @@ test "chart normalizes units and preserves missing samples" {
         Reading { cpu: "1000000000n", memory: "1Mi", timestamp: "b", window: "15s" },
         Reading { cpu: "-", memory: "-", timestamp: "c", window: "15s" }
     ]
-    assert chart(history, false) == "▄█ "
-    assert chart(history, true) == "▄█ "
+    assert graph(history, false, 32, 5)[0].contains("●")
+    assert graph(history, true, 32, 5)[2].contains("●")
+    assert graph(history, false, 32, 5)[4].ends_with("      ")
+}
+
+test "history survives selection and ignores repeated timestamps" {
+    let history = Map.new<str, Vec<Reading>>()
+    let rows: Vec<Row> = [Row {
+        uid: "u", pod: "web", container: "app", phase: "Running", created: .None,
+        pending: false, restarts: 0, reading: .Some(Reading { cpu: "1m", memory: "1Mi", timestamp: "a", window: "15s" })
+    }]
+    record_history(mut history, rows)
+    record_history(mut history, rows)
+    assert readings(history, rows[0]).len() == 1
+    rows[0].reading = .Some(Reading { cpu: "3m", memory: "2Mi", timestamp: "b", window: "15s" })
+    record_history(mut history, rows)
+    assert readings(history, rows[0]).len() == 2
+    rows[0].uid = "new"
+    record_history(mut history, rows)
+    assert readings(history, rows[0]).len() == 1
 }

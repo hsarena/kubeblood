@@ -11,6 +11,8 @@ pub struct EventTab {
 }
 
 pub struct EventTarget {
+    context: str
+    scope: str
     generation: u64
     uid: str
     cluster: bool
@@ -30,7 +32,7 @@ priv fn command(context: str, scope: str, target: EventTarget) -> std.sys.Comman
     cmd
 }
 
-pub fn stream_events(context: str, scope: str, requests: std.sync.Channel<EventTarget>,
+pub fn stream_events(requests: std.sync.Channel<EventTarget>,
     move out: std.sync.Sink<Message>, wake: terminal.Waker
 ) needs { std.sys.Process, terminal.TermWakeSys } {
     defer std.sync.Sink.release(move out)
@@ -38,7 +40,7 @@ pub fn stream_events(context: str, scope: str, requests: std.sync.Channel<EventT
         let next: Option<EventTarget> = try requests.recv()
         let .Some(target) = next else { return }
         if target.generation == 0 { continue }
-        let cmd = command(context, scope, target)
+        let cmd = command(target.context, target.scope, target)
         let result: Option<bool> = try stream(cmd, requests, out, wake, target.generation, true)
         let status = if result ?? false { "Stopped" } else { "Unavailable · check event permissions" }
         if out.send(.EventEnd { generation: target.generation, status }).is_err() { return }
@@ -82,9 +84,9 @@ pub fn draw_events(tab: EventTab, mut v: tui.View<Message>) {
 }
 
 test "event requests preserve the selected scope" {
-    let pod = command("ctx", "demo", EventTarget { generation: 1, uid: "u", cluster: false })
-    let ns = command("ctx", "demo", EventTarget { generation: 2, uid: "", cluster: false })
-    let cluster = command("ctx", "demo", EventTarget { generation: 3, uid: "", cluster: true })
+    let pod = command("ctx", "demo", EventTarget { context: "ctx", scope: "demo", generation: 1, uid: "u", cluster: false })
+    let ns = command("ctx", "demo", EventTarget { context: "ctx", scope: "demo", generation: 2, uid: "", cluster: false })
+    let cluster = command("ctx", "demo", EventTarget { context: "ctx", scope: "demo", generation: 3, uid: "", cluster: true })
     assert pod.args[4] == "--field-selector=involvedObject.uid=u"
     assert ns.args[3] == "--namespace=demo"
     assert ns.args[4] == "--watch"

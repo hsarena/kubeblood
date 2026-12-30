@@ -1,0 +1,86 @@
+namespace kubeblood
+
+pub struct Connection {
+    context: str
+    scope: str
+    inventory: Inventory
+}
+
+pub struct PickerRequest {
+    generation: u64
+    namespaces: bool
+    selected: Option<str>
+}
+
+pub fn connect(context: str, scope: str) -> Connection needs { std.sys.Process } fails { std.sys.Nonzero, std.sys.IoError, std.json.Bad } {
+    let list = parse_inventory(inventory(context, scope)?, scope)?
+    Connection { context: context.clone(), scope: scope.clone(), inventory: list }
+}
+
+// Keep the old namespace active until the replacement inventory is available.
+// Only the data workers restart, so the terminal host stays open throughout.
+priv fn serve(connection: Connection, requests: std.sync.Channel<PickerRequest>,
+    out: std.sync.Sink<Message>, wake: terminal.Waker
+) -> Option<Connection> needs { std.sys.Process, terminal.TermWakeSys } {
+    while !requests.is_closed() {
+        let next: Option<PickerRequest> = try requests.recv()
+        let .Some(target) = next else { return .None }
+        if target.selected is .Some(name) {
+            let candidate: Option<Connection> = try {
+                if target.namespaces { connect(connection.context, name)? }
+                else { connect(name, context_namespace(name)?)? }
+            }
+            if candidate.is_some() { return candidate }
+            if out.send(.SwitchFailed).is_err() { return .None }
+        } else {
+            let list: Option<Vec<str>> = try choices(connection.context, target.namespaces)
+            if out.send(.Choices { generation: target.generation, items: list ?? Vec.new() }).is_err() { return .None }
+        }
+        let _ = wake.wake()
+    }
+    .None
+}
+
+pub fn manage_connection(initial: Connection, requests: std.sync.Channel<PickerRequest>,
+    move out: std.sync.Sink<Message>, wake: terminal.Waker
+) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+    defer std.sync.Sink.release(move out)
+    let current = initial.clone()
+    while !requests.is_closed() {
+        let stop = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move stop)
+        let next = scope {
+            let watch = fork { watch_pods(current.context, current.scope, current.inventory.version, stop, out.share(), wake) }
+            let metrics = fork { poll_metrics(current.context, current.scope, stop, out.share(), wake) }
+            let result = serve(current, requests, out, wake)
+            stop.close()
+            watch.join_ok()
+            metrics.join_ok()
+            result
+        }
+        let .Some(connection) = next else { return }
+        current = connection.clone()
+        if out.send(.Connected { connection }).is_err() { return }
+        let _ = wake.wake()
+    }
+}
+
+pub fn filtered(items: Vec<str>, query: str) -> Vec<str> {
+    let tokens = query.split(" ")
+    let result = Vec.new<str>()
+    for item in items {
+        let matches = for token in tokens {
+            if !token.is_empty() && !item.contains(token) { break false }
+        } else { true }
+        if matches { result.push(item.clone()) }
+    }
+    result
+}
+
+test "namespace filtering matches every search term" {
+    let items: Vec<str> = ["west-app", "east-app", "east-db"]
+    let result = filtered(items, "app east")
+    assert result.len() == 1
+    assert result[0] == "east-app"
+    assert filtered(items, "").len() == 3
+}
