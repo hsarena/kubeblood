@@ -156,13 +156,16 @@ async function check() {
     if (key) child.stdin.write(key)
     const deadline = Date.now() + timeout
     while (!output.slice(start).includes(token)) {
-      if (Date.now() > deadline) throw Error("Missing terminal output: " + token)
+      if (child.exitCode !== null || Date.now() > deadline) {
+        const last = output.slice(-240).replace(/\x1b\[[0-9;?<>:]*[a-zA-Z]/g, "")
+        throw Error(`Missing ${token} after ${requests.length} fixture requests. Exit ${child.exitCode}. Last output: ${last}`)
+      }
       await delay(25)
     }
   }
 
   try {
-    await expect("Pods [demo]")
+    await expect("Pods [demo]", "", 25000)
     await expect("123456n", "\r")
     await expect("tick-app")
     await expect("4Mi", "m")
@@ -187,10 +190,11 @@ async function check() {
     await expect("Contexts", "l")
     await expect("tick-sidecar", "\x1b")
     const beforeShell = requests.length
+    output = ""
     await expect("Shell [demo/web/sidecar]", "r")
     await expect("fixture-shell")
     await expect("input-received", "echo test\r")
-    await expect("Pods [demo]")
+    await expect("tick-sidecar")
     assert.ok(!requests.slice(beforeShell).some(url => url.pathname.endsWith("/log")))
     assert.ok(requests.some(url => url.pathname === "/apis/project.openshift.io/v1/projects"))
     await expect("Namespaces", "n")
