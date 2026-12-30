@@ -1,0 +1,285 @@
+namespace kubeblood
+
+@derive(std.Json)
+priv struct Metadata {
+    name: str
+    uid: Option<str>
+    creationTimestamp: Option<str>
+    deletionTimestamp: Option<str>
+    r#namespace: str
+}
+
+@derive(std.Json)
+priv struct Container {
+    name: str
+}
+
+@derive(std.Json)
+priv struct Spec {
+    containers: Vec<Container>
+    initContainers: Option<Vec<Container>>
+}
+
+@derive(std.Json)
+priv struct Waiting {
+    reason: Option<str>
+}
+
+@derive(std.Json)
+priv struct ContainerState {
+    waiting: Option<Waiting>
+    terminated: Option<Waiting>
+}
+
+@derive(std.Json)
+priv struct ContainerStatus {
+    name: str
+    state: Option<ContainerState>
+    restartCount: Option<u64>
+}
+
+@derive(std.Json)
+priv struct Status {
+    phase: Option<str>
+    reason: Option<str>
+    containerStatuses: Option<Vec<ContainerStatus>>
+    initContainerStatuses: Option<Vec<ContainerStatus>>
+}
+
+@derive(std.Json)
+priv struct Pod {
+    metadata: Metadata
+    spec: Spec
+    status: Option<Status>
+}
+
+@derive(std.Json)
+priv struct ListMetadata {
+    resourceVersion: Option<str>
+}
+
+@derive(std.Json)
+priv struct Pods {
+    items: Vec<Pod>
+    metadata: Option<ListMetadata>
+}
+
+@derive(std.Json)
+priv struct Usage {
+    cpu: Option<str>
+    memory: Option<str>
+}
+
+@derive(std.Json)
+priv struct ContainerSample {
+    name: str
+    usage: Usage
+}
+
+@derive(std.Json)
+priv struct PodSample {
+    metadata: Metadata
+    timestamp: str
+    window: str
+    containers: Vec<ContainerSample>
+}
+
+@derive(std.Json)
+priv struct Samples {
+    items: Vec<PodSample>
+}
+
+priv fn safe_text(value: str) -> str {
+    if value.is_empty() { return "-" }
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        if byte < 33 || byte > 126 { return "-" }
+    }
+    value.clone()
+}
+
+pub struct Reading {
+    cpu: str
+    memory: str
+    timestamp: str
+    window: str
+}
+
+pub struct Row {
+    uid: str
+    created: Option<std.time.Timestamp>
+    pending: bool
+    restarts: u64
+    pod: str
+    phase: str
+    container: str
+    reading: Option<Reading>
+}
+
+pub struct Sample {
+    reading: Reading
+    uid: Option<str>
+}
+
+pub fn index_samples(data: str, scope: str) -> Map<str, Sample> fails { std.json.Bad } {
+    let samples = std.json.decode<Samples>(data)?
+    let rows = Map.new<str, Sample>()
+    for pod in samples.items {
+        if pod.metadata.r#namespace != scope { continue }
+        let timestamp = safe_text(pod.timestamp)
+        let window = safe_text(pod.window)
+        for container in pod.containers {
+            let cpu = safe_text(container.usage.cpu ?? "-")
+            let memory = safe_text(container.usage.memory ?? "-")
+            let key = "${pod.metadata.name}/${container.name}"
+            rows.insert(key, Sample {
+                uid: pod.metadata.uid.clone()
+                reading: Reading { cpu, memory, timestamp: timestamp.clone(), window: window.clone() }
+            })
+        }
+    }
+    rows
+}
+
+priv fn matching_sample(sample: Option<Sample>, pod_uid: str, created: Option<std.time.Timestamp>) -> Option<Reading> {
+    let .Some(value) = sample else { return .None }
+    if value.uid is .Some(uid) {
+        if uid != pod_uid { return .None }
+    }
+    if created is .Some(start) {
+        let stamp: Option<std.time.Timestamp> = try std.time.parse_rfc3339(value.reading.timestamp)
+        let .Some(time) = stamp else { return .None }
+        if time.ns < start.ns { return .None }
+    }
+    .Some(value.reading.clone())
+}
+
+priv fn pod_phase(pod: Pod) -> str {
+    if pod.metadata.deletionTimestamp.is_some() { return "Terminating" }
+    let .Some(status) = pod.status else { return "-" }
+    if status.reason is .Some(reason) { return safe_text(reason) }
+    if status.containerStatuses is .Some(containers) {
+        for container in containers {
+            if container.state is .Some(state) {
+                if state.waiting is .Some(waiting) {
+                    if waiting.reason is .Some(reason) { return safe_text(reason) }
+                }
+                if state.terminated is .Some(termination) {
+                    if termination.reason is .Some(reason) { return safe_text(reason) }
+                }
+            }
+        }
+    }
+    safe_text(status.phase ?? "-")
+}
+
+priv fn restart_count(pod: Pod, name: str) -> u64 {
+    let .Some(status) = pod.status else { return 0 }
+    if status.containerStatuses is .Some(containers) {
+        for container in containers {
+            if container.name == name { return container.restartCount ?? 0 }
+        }
+    }
+    if status.initContainerStatuses is .Some(init) {
+        for container in init {
+            if container.name == name { return container.restartCount ?? 0 }
+        }
+    }
+    0
+}
+
+pub struct Inventory {
+    rows: Vec<Row>
+    version: str
+}
+
+pub fn snapshot(inventory: str, metrics: str, scope: str) -> Vec<Row> fails { std.json.Bad } {
+    let list = parse_inventory(inventory, scope)?
+    let result = list.rows.clone()
+    let samples: Option<Map<str, Sample>> = try index_samples(metrics, scope)
+    apply_metrics(mut result, samples ?? Map.new<str, Sample>())
+    result
+}
+
+pub fn parse_inventory(inventory: str, scope: str) -> Inventory fails { std.json.Bad } {
+    let pods = std.json.decode<Pods>(inventory)?
+    let version = if pods.metadata is .Some(meta) { meta.resourceVersion.clone() ?? "" } else { "" }
+    let output = Vec.new<Row>()
+    for pod in pods.items {
+        if pod.metadata.r#namespace != scope { continue }
+        let name = safe_text(pod.metadata.name)
+        let phase = pod_phase(pod)
+        let created: Option<std.time.Timestamp> = try std.time.parse_rfc3339(pod.metadata.creationTimestamp ?? "")
+        let containers = pod.spec.containers.clone()
+        if pod.spec.initContainers is .Some(init) {
+            for container in init { containers.push(container.clone()) }
+        }
+        for container in containers {
+            let label = safe_text(container.name)
+            let restarts = restart_count(pod, label)
+            output.push(Row {
+                uid: pod.metadata.uid.clone() ?? ""
+                created
+                restarts
+                pending: phase == "Pending" && restarts == 0
+                pod: name.clone()
+                phase: phase.clone()
+                container: label
+                reading: .None
+            })
+        }
+    }
+    Inventory { rows: output, version }
+}
+
+pub fn apply_metrics(mut rows: Vec<Row>, indexed: Map<str, Sample>) {
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let key = "${row.pod}/${row.container}"
+        rows[i].reading = matching_sample(indexed.get_cloned(key), row.uid, row.created)
+    }
+}
+
+test "pod inventory remains available when metrics are missing or malformed" {
+    let inventory = "{\"items\":[{\"metadata\":{\"name\":\"web\",\"namespace\":\"demo\",\"uid\":\"one\"},\"spec\":{\"containers\":[{\"name\":\"app\"},{\"name\":\"sidecar\"}]}}]}"
+    let rows = snapshot(inventory, "{}", "demo")?
+    assert rows.len() == 2
+    assert rows[0].reading.is_none()
+    assert rows[1].reading.is_none()
+    assert snapshot(inventory, "{}", "other")?.len() == 0
+}
+
+test "only matching containers get samples and zero remains a measurement" {
+    let inventory = "{\"items\":[{\"metadata\":{\"name\":\"web\",\"namespace\":\"demo\"},\"spec\":{\"containers\":[{\"name\":\"app\"},{\"name\":\"sidecar\"}]}}]}"
+    let samples = "{\"items\":[{\"metadata\":{\"name\":\"web\",\"namespace\":\"demo\"},\"timestamp\":\"now\",\"window\":\"15s\",\"containers\":[{\"name\":\"app\",\"usage\":{\"cpu\":\"0\",\"memory\":\"8Mi\"}}]}]}"
+    let rows = snapshot(inventory, samples, "demo")?
+    assert rows[1].reading.is_none()
+    let .Some(sample) = rows[0].reading else { assert false; return }
+    assert sample.cpu == "0"
+    assert sample.memory == "8Mi"
+}
+
+test "replacement pod rejects a previous incarnation's metrics" {
+    let inventory = "{\"items\":[{\"metadata\":{\"name\":\"web\",\"namespace\":\"demo\",\"uid\":\"new\",\"creationTimestamp\":\"2026-01-01T10:00:00Z\"},\"spec\":{\"containers\":[{\"name\":\"app\"}]},\"status\":{\"phase\":\"Running\",\"containerStatuses\":[{\"name\":\"app\",\"state\":{\"waiting\":{\"reason\":\"CrashLoopBackOff\"}}}]}}]}"
+    let samples = "{\"items\":[{\"metadata\":{\"name\":\"web\",\"namespace\":\"demo\"},\"timestamp\":\"2026-01-01T09:59:59Z\",\"window\":\"15s\",\"containers\":[{\"name\":\"app\",\"usage\":{\"cpu\":\"500m\"}}]}]}"
+    let rows = snapshot(inventory, samples, "demo")?
+    assert rows[0].phase == "CrashLoopBackOff"
+    assert rows[0].reading.is_none()
+    assert snapshot(inventory, samples.replace("09:59:59", "10:00:01"), "demo")?[0].reading.is_some()
+}
+
+test "matching timestamps and UIDs are accepted" {
+    let inventory = "{\"items\":[{\"metadata\":{\"name\":\"web\",\"namespace\":\"demo\",\"uid\":\"test-uid\",\"creationTimestamp\":\"2026-01-01T10:00:00Z\"},\"spec\":{\"containers\":[{\"name\":\"app\"},{\"name\":\"sidecar\"}]}}]}"
+    let samples = "{\"items\":[{\"metadata\":{\"name\":\"web\",\"namespace\":\"demo\",\"uid\":\"test-uid\",\"creationTimestamp\":\"2026-01-01T10:00:00Z\"},\"timestamp\":\"2026-12-30T00:00:00Z\",\"window\":\"15s\",\"containers\":[{\"name\":\"app\",\"usage\":{\"cpu\":\"123456n\",\"memory\":\"14Mi\"}}]}]}"
+    let rows = snapshot(inventory, samples, "demo")?
+    assert rows[0].reading.is_some()
+    assert rows[1].reading.is_none()
+}
+
+test "init containers are navigable and terminating pods remain visible" {
+    let pods = "{\"items\":[{\"metadata\":{\"name\":\"p\",\"namespace\":\"demo\",\"deletionTimestamp\":\"2026-01-01T10:00:00Z\"},\"spec\":{\"containers\":[{\"name\":\"main\"}],\"initContainers\":[{\"name\":\"init\"}]}}]}"
+    let rows = parse_inventory(pods, "demo")?.rows
+    assert rows.len() == 2
+    assert rows[1].container == "init"
+    assert rows[0].phase == "Terminating"
+}

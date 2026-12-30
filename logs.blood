@@ -1,0 +1,80 @@
+namespace kubeblood
+
+// Preserve a partial UTF-8 scalar across pipe reads, including multibyte log text.
+priv fn complete_bytes(buf: std.bytes.Bytes) -> u64 {
+    let end = buf.len()
+    let pos = end
+    while pos > 0 && end - pos < 4 {
+        pos -= 1
+        let byte = buf.byte(pos)
+        if byte < 128 { return end }
+        if byte < 192 { continue }
+        let size: u64 = if byte < 224 { 2 } else if byte < 240 { 3 } else { 4 }
+        if end - pos < size { return pos }
+        return end
+    }
+    end
+}
+
+pub fn stream<T: std.Portable>(cmd: std.sys.Command, requests: std.sync.Channel<T>,
+    out: std.sync.Sink<Message>, wake: terminal.Waker, generation: u64, events: bool
+) -> bool needs { std.sys.Process, terminal.TermWakeSys } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = std.sys.spawn_io(cmd, options)?
+    defer child.abort()
+    child.close_stdin()
+    let buffer = std.bytes.Bytes.new()
+    while !requests.is_closed() && requests.len() == 0 {
+        let n = try { child.read_stdout_within(mut buffer, 100000000)? } catch {
+            std.sys.IoError{kind: .TimedOut, ..} => { continue }
+            _ => ?
+        }
+        if n == 0 {
+            let exit = child.wait_within(100000000)?
+            return exit is .Some(.Code { code: 0 })
+        }
+        let complete = complete_bytes(buffer)
+        if complete == 0 { continue }
+        let text = std.text.from_utf8_lossy(buffer.view_range(0, complete))
+        buffer.consume(complete)
+        let message = if events { Message.EventLine { generation, text } } else { Message.Log { generation, text } }
+        if out.send(move message).is_err() { return false }
+        let _ = wake.wake()
+    }
+    true
+}
+
+pub fn stream_logs(context: str, scope: str, requests: std.sync.Channel<Target>,
+    move out: std.sync.Sink<Message>, wake: terminal.Waker
+) needs { std.sys.Process, terminal.TermWakeSys } {
+    defer std.sync.Sink.release(move out)
+    while !requests.is_closed() {
+        let next: Option<Target> = try requests.recv()
+        let .Some(target) = next else { return }
+        let generation = target.generation
+        if target.pod.is_empty() { continue }
+        let cmd = std.sys.command("kubectl")
+        cmd.args.push("--context=$context")
+        cmd.args.push("--namespace=$scope")
+        cmd.args.push("logs")
+        cmd.args.push("--follow")
+        cmd.args.push("--tail=200")
+        cmd.args.push("--container=${target.container}")
+        cmd.args.push(target.pod.clone())
+        let result: Option<bool> = try stream(cmd, requests, out, wake, generation, false)
+        if !(result ?? false) {
+            let _ = out.send(.Log { generation, text: "Logs unavailable · check pod status and pods/log access." })
+        }
+        if out.send(.End { generation }).is_err() { return }
+        let _ = wake.wake()
+    }
+}
+
+test "split UTF-8 character stays in the pipe buffer" {
+    let bytes = std.bytes.of_str("aش")
+    let buf = std.bytes.Bytes.from_vec(move bytes)
+    assert complete_bytes(buf) == 3
+    buf.truncate(2)
+    assert complete_bytes(buf) == 1
+}

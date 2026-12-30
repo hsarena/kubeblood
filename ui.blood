@@ -1,0 +1,606 @@
+namespace kubeblood
+
+pub struct Target {
+    generation: u64
+    pod: str
+    container: str
+}
+
+pub enum Message {
+    EventLine { generation: u64, text: str }
+    EventEnd { generation: u64, status: str }
+    Log { generation: u64, text: str }
+    End { generation: u64 }
+    Refresh { rows: Vec<Row>, now: std.time.Timestamp, version: str }
+    RefreshFailed
+    Metrics { samples: Map<str, Sample>, now: std.time.Timestamp, outcome: str, elapsed_ms: u64 }
+}
+
+priv struct State {
+    scope: str
+    context: str
+    rows: Vec<Row>
+    cursor: u64
+    opened: Option<u64>
+    generation: u64
+    memory: bool
+    logs: Vec<str>
+    pending: str
+    ended: bool
+    tabs: Vec<EventTab>
+    page: u64
+    event_generation: u64
+    log_focus: bool
+    shell: bool
+    picker: Option<bool>
+    options: Vec<str>
+    choices: Vec<str>
+    query: str
+    choice: u64
+    history: Vec<Reading>
+    back: u64
+    notice: str
+    now: std.time.Timestamp
+    metrics: Map<str, Sample>
+    metrics_status: str
+    metrics_calls: u64
+    metrics_failures: u64
+    refresh_failures: u64
+    version: str
+}
+
+priv fn age(created: Option<std.time.Timestamp>, now: std.time.Timestamp) -> str {
+    let .Some(start) = created else { return "-" }
+    if now.ns < start.ns { return "-" }
+    let seconds = now.ns / 1000000000 - start.ns / 1000000000
+    if seconds >= 86400 { return "${seconds / 86400}d" }
+    if seconds >= 3600 { return "${seconds / 3600}h" }
+    if seconds >= 60 { return "${seconds / 60}m" }
+    "${seconds}s"
+}
+
+priv fn draw(s: State, mut v: tui.View<Message>) {
+    if s.picker is .Some(namespaces) {
+        v.col(tui.Box { width: .Fill, height: .Fill, border: .Single }) { mut v =>
+            v.text(if namespaces { " Namespaces " } else { " Contexts " }, .{ bold: true })
+            v.text(" ↑↓ Select    Enter Connect    Esc Cancel", .{ dim: true })
+            v.text_untrusted(" Filter: ${s.query}", .{ bold: true })
+            if s.options.len() == 0 { v.text(" No matches") }
+            v.scroll("choices", tui.Scroll { width: .Fill, height: .Fill, offset_y: if s.choice + 5 >= v.height().to_u64() { s.choice.to_u32() } else { 0 } }) { mut v =>
+                for i in 0..s.options.len() {
+                    v.text_untrusted(s.options[i], .{ reverse: i == s.choice, width: .Fill })
+                }
+            }
+        }
+        return
+    }
+    if s.page != 0 {
+        v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            v.text_untrusted(tabs_title(s), .{ reverse: true, width: .Fill })
+            if s.page == 1 {
+                v.text(" Debug", .{ bold: true })
+                v.text(" Containers: ${s.rows.len()} · Logs: ${s.logs.len()} lines · Samples: ${s.history.len()}")
+                v.text_untrusted(" Inventory version: ${s.version}   ${s.notice}")
+                v.text(" pod_refresh_failures=${s.refresh_failures}")
+                v.text(" metrics_calls=${s.metrics_calls} metrics_failures=${s.metrics_failures}")
+                v.text(" ${s.metrics_status}")
+            } else { draw_events(s.tabs[s.page - 2], mut v) }
+        }
+        return
+    }
+    let visible = v.height().to_u64() / 2
+    let pod_start = s.cursor
+    let before: u64 = 0
+    let pos = s.cursor
+    while pos > 0 && before + 5 < visible {
+        pos -= 1
+        if pos > 0 && s.rows[pos - 1].pod == s.rows[pos].pod { continue }
+        before += 1
+        pod_start = pos
+    }
+    let log_end = s.logs.len() - s.back
+    let log_start = log_end
+    let width = v.width().to_u64()
+    let used: u64 = 4
+    while log_start > 0 && width > 4 && used < visible {
+        let line = s.logs[log_start - 1]
+        used += 1 + line.len() / (width - 4)
+        log_start -= 1
+    }
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        v.text_untrusted(tabs_title(s), .{ reverse: true, width: .Fill })
+        v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            v.col(tui.Box { width: .Fill, height: .Fill, border: .Single }) { mut v =>
+                v.text(" Pods [${s.scope}]", .{ bold: true, reverse: !s.log_focus })
+                v.text(" STATUS   AGE   NAME", .{ dim: true })
+                if s.rows.len() == 0 { v.text(" No pods") }
+                v.scroll("pods", tui.Scroll { width: .Fill, height: .Fill, offset_y: 0 }) { mut v =>
+                    let shown: u64 = 0
+                    for i in pod_start..s.rows.len() {
+                        let row = s.rows[i]
+                        if i > 0 && s.rows[i - 1].pod == row.pod { continue }
+                        if shown + 4 >= visible { break }
+                        shown += 1
+                        v.text(" ${row.phase}   ${age(row.created, s.now)}   ${row.pod}", .{ width: .Fill, reverse: i == s.cursor })
+                    }
+                }
+            }
+            v.col(tui.Box { width: .Fill, height: .Fill, border: .Single }) { mut v =>
+                v.text(" Resources", .{ bold: true })
+                v.text(if s.memory { " M:Memory    C:CPU " } else { " C:CPU    M:Memory " }, .{ reverse: true, width: .Fill })
+                if s.opened is .Some(i) {
+                    let row = s.rows[i]
+                    v.text(" ${row.pod} / ${row.container}", .{ bold: true })
+                    if row.reading is .Some(sample) {
+                        let value = if s.memory { sample.memory.clone() } else { sample.cpu.clone() }
+                        v.text(" $value", .{ bold: true })
+                        v.text(" ${chart(s.history, s.memory)}", .{ bold: true })
+                        let stamp: Option<std.time.Timestamp> = try std.time.parse_rfc3339(sample.timestamp)
+                        v.text(" Sample  ${sample.timestamp}  ${age(stamp, s.now)} ago", .{ dim: true })
+                        v.text(" Window  ${sample.window}", .{ dim: true })
+                    } else { v.text(" Metrics unavailable") }
+                } else { v.text(" Select a pod and press Enter") }
+            }
+        }
+        v.col(tui.Box { width: .Fill, height: .Fill, border: .Single }) { mut v =>
+            if s.opened is .Some(i) {
+                let row = s.rows[i]
+                let status = if row.pending { "Waiting for container" } else if s.back > 0 { "Paused · End resumes" } else if s.ended { "Stopped" } else { "Following" }
+                v.text(" Logs [${row.container}]  $status", .{ bold: true, reverse: s.log_focus })
+                v.scroll("logs", tui.Scroll { width: .Fill, height: .Fill, offset_y: 0 }) { mut v =>
+                    for line in s.logs[log_start..log_end] { v.text_untrusted(line, .{ width: .Fill, wrap: true }) }
+                    if s.back == 0 { v.text_untrusted(s.pending, .{ width: .Fill, wrap: true }) }
+                }
+            } else { v.text(" Logs", .{ bold: true }) }
+        }
+        v.text_untrusted(" ${s.context}   ${s.notice}", .{ reverse: true, width: .Fill })
+    }
+}
+
+priv fn select_next(mut s: State, forward: bool) {
+    if s.rows.len() == 0 { return }
+    let old = s.rows[s.cursor].pod
+    if forward {
+        let i = s.cursor + 1
+        while i < s.rows.len() && s.rows[i].pod == old { i += 1 }
+        if i < s.rows.len() { s.cursor = i }
+    } else if s.cursor > 0 {
+        s.cursor -= 1
+        while s.cursor > 0 && s.rows[s.cursor - 1].pod == s.rows[s.cursor].pod { s.cursor -= 1 }
+    }
+}
+
+// The UI is the sole producer. Replace obsolete selections instead of waiting
+// for a worker that may itself be waiting for the UI to drain its inbox.
+priv fn select_target<T: std.Portable + std.Clone>(requests: std.sync.Channel<T>, target: T) {
+    if requests.try_send(target.clone()) is .Err(.Full { .. }) {
+        let _ = requests.try_recv()
+        let _ = requests.try_send(target.clone())
+    }
+}
+
+priv fn open_pod(mut s: State, requests: std.sync.Channel<Target>) {
+    if s.rows.len() == 0 { return }
+    let i = s.cursor
+    if s.opened is .Some(previous) {
+        if s.rows[previous].pod == s.rows[s.cursor].pod {
+            if s.ended && !s.rows[previous].pending { i = previous }
+            else if previous + 1 < s.rows.len() && s.rows[previous + 1].pod == s.rows[i].pod {
+                i = previous + 1
+            } else if previous == s.cursor { return }
+        }
+    }
+    let row = s.rows[i]
+    s.generation += 1
+    s.notice = ""
+    s.opened = .Some(i)
+    s.history = Vec.new()
+    if row.reading is .Some(sample) { s.history.push(sample.clone()) }
+    s.back = 0
+    s.logs = Vec.new()
+    s.pending = ""
+    s.ended = row.pending
+    let pod = if row.pending { "" } else { row.pod.clone() }
+    select_target(requests, Target { generation: s.generation, pod, container: row.container.clone() })
+}
+
+priv fn tabs_title(s: State) -> str {
+    let title = " 1:Pods  2:Debug"
+    for i in 0..s.tabs.len() { title.push("  ${i + 3}:Events ${s.tabs[i].label}") }
+    if s.page == 0 { title.push("   Enter Open  N Namespace  L Context  E Events  R Shell  C CPU  M Memory  Q Quit") }
+    else { title.push("   ← → Switch   Ctrl+Z Close   Q Quit") }
+    title
+}
+
+priv fn activate_page(mut s: State, page: u64, requests: std.sync.Channel<EventTarget>) {
+    if page >= s.tabs.len() + 2 { return }
+    s.page = page
+    s.event_generation += 1
+    if page < 2 {
+        select_target(requests, EventTarget { generation: 0, uid: "", cluster: false })
+        return
+    }
+    let tab = s.tabs[page - 2]
+    select_target(requests, EventTarget { generation: s.event_generation, uid: tab.uid.clone(), cluster: tab.cluster })
+    s.tabs[page - 2].status = "Watching"
+    s.tabs[page - 2].pending = ""
+    s.tabs[page - 2].lines = Vec.new()
+    s.tabs[page - 2].cursor = 0
+}
+
+priv fn open_events(mut s: State, requests: std.sync.Channel<EventTarget>, mods: u8) {
+    let cluster = mods == terminal.MOD_CTRL
+    let label = if cluster { "cluster" } else { s.scope.clone() }
+    let uid = ""
+    if mods == 0 {
+        if s.rows.len() == 0 { return }
+        let row = s.rows[s.cursor]
+        if row.uid.is_empty() { s.notice = "Pod UID unavailable"; return }
+        uid = row.uid.clone()
+        label = row.pod.clone()
+    }
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].uid == uid && s.tabs[i].cluster == cluster {
+            activate_page(mut s, i + 2, requests)
+            return
+        }
+    }
+    if s.tabs.len() == 7 { s.notice = "Close an event tab with Ctrl+Z first."; return }
+    s.tabs.push(EventTab { label, uid, cluster, lines: Vec.new(), cursor: 0, pending: "", status: "" })
+    activate_page(mut s, s.tabs.len() + 1, requests)
+}
+
+priv fn navigate(mut s: State, ev: terminal.Event, requests: std.sync.Channel<EventTarget>) -> bool {
+    if ev is .Key { code, mods, kind, .. } {
+        if kind == terminal.KEY_RELEASE { return false }
+        if mods == terminal.MOD_ALT && code >= '1' && code <= '9' {
+            activate_page(mut s, (code - '1').to_u64(), requests)
+            return true
+        }
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_LEFT, 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_LEFT, terminal.MOD_SHIFT), ev) {
+        activate_page(mut s, if s.page > 0 { s.page - 1 } else { s.tabs.len() + 1 }, requests)
+    } else if tui.matches_chord(tui.chord(terminal.KEY_RIGHT, 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_RIGHT, terminal.MOD_SHIFT), ev) {
+        activate_page(mut s, (s.page + 1) % (s.tabs.len() + 2), requests)
+    } else if tui.matches_chord(tui.chord('z', terminal.MOD_CTRL), ev) && s.page >= 2 {
+        let _ = s.tabs.try_remove(s.page - 2)
+        activate_page(mut s, 0, requests)
+    } else if s.page != 0 && tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+        activate_page(mut s, 0, requests)
+    } else if s.page == 0 && tui.matches_chord(tui.chord('e', 0), ev) { open_events(mut s, requests, 0) }
+    else if s.page == 0 && tui.matches_chord(tui.chord('e', terminal.MOD_SHIFT), ev) { open_events(mut s, requests, terminal.MOD_SHIFT) }
+    else if s.page == 0 && tui.matches_chord(tui.chord('e', terminal.MOD_CTRL), ev) { open_events(mut s, requests, terminal.MOD_CTRL) }
+    else if s.page >= 2 {
+        let pos = s.page - 2
+        if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) && s.tabs[pos].cursor > 0 { s.tabs[pos].cursor -= 1 }
+        else if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) && s.tabs[pos].cursor + 1 < s.tabs[pos].lines.len() { s.tabs[pos].cursor += 1 }
+        else { return false }
+    } else { return false }
+    true
+}
+
+priv fn filter_picker(mut s: State, ev: terminal.Event) -> bool {
+    if tui.matches_chord(tui.chord(terminal.KEY_BACKSPACE, 0), ev) && !s.query.is_empty() {
+        s.query = s.query[0..s.query.len() - 1].clone()
+    } else if ev is .Key { code, kind, mods, .. } {
+        if kind == terminal.KEY_RELEASE || mods != 0 || code < 32 || code > 126 || s.query.len() >= 128 { return false }
+        let bytes = Vec.new<u8>()
+        bytes.push(code.to_u8())
+        s.query.push(std.text.from_utf8_lossy(bytes))
+    } else { return false }
+    let tokens = s.query.split(" ")
+    s.options = Vec.new()
+    for item in s.choices {
+        let matches = for token in tokens {
+            if !token.is_empty() && !item.contains(token) { break false }
+        } else { true }
+        if matches { s.options.push(item.clone()) }
+    }
+    s.choice = 0
+    true
+}
+
+priv fn on_key(mut s: State, ev: terminal.Event, requests: std.sync.Channel<Target>, event_requests: std.sync.Channel<EventTarget>) -> tui.Action {
+    if (s.picker.is_none() && tui.matches_chord(tui.chord('q', 0), ev)) || tui.matches_chord(tui.chord('q', terminal.MOD_CTRL), ev) {
+        s.picker = .None
+        return .Quit
+    }
+    if s.picker.is_some() {
+        if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) { s.picker = .None }
+        else if tui.matches_chord(tui.chord(terminal.KEY_RIGHT, 0), ev) && s.choice + 1 < s.options.len() { s.choice += 1 }
+        else if tui.matches_chord(tui.chord(terminal.KEY_LEFT, 0), ev) && s.choice > 0 { s.choice -= 1 }
+        else if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) && s.choice + 1 < s.options.len() { s.choice += 1 }
+        else if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) && s.choice > 0 { s.choice -= 1 }
+        else if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) && s.options.len() > 0 { return .Quit }
+        else if !filter_picker(mut s, ev) { return .None }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('l', terminal.MOD_CTRL), ev) || tui.matches_chord(tui.chord('n', 0), ev) || tui.matches_chord(tui.chord('l', 0), ev) {
+        s.picker = .Some(tui.matches_chord(tui.chord('n', 0), ev))
+        s.options = Vec.new()
+        s.choices = Vec.new()
+        s.query = ""
+        return .Quit
+    }
+    if navigate(mut s, ev, event_requests) { return .Redraw }
+    if s.page != 0 { return .None }
+    if tui.matches_chord(tui.chord('t', 0), ev) || tui.matches_chord(tui.chord('f', 0), ev) {
+        s.notice = "Pod Metrics API provides CPU and memory only."
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev) {
+        s.log_focus = !s.log_focus
+    }
+    else if tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, 0), ev) {
+        s.back = std.num.min(s.back + 8, s.logs.len())
+        if s.back >= s.logs.len() && s.logs.len() > 0 { s.back = s.logs.len() - 1 }
+    }
+    else if tui.matches_chord(tui.chord(terminal.KEY_PAGE_DOWN, 0), ev) {
+        s.back = if s.back > 8 { s.back - 8 } else { 0 }
+    }
+    else if tui.matches_chord(tui.chord(terminal.KEY_END, 0), ev) { s.back = 0 }
+    else if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) {
+        if s.log_focus { if s.back > 0 { s.back -= 1 } } else { select_next(mut s, true) }
+    }
+    else if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) {
+        if s.log_focus { if s.back + 1 < s.logs.len() { s.back += 1 } } else { select_next(mut s, false) }
+    }
+    else if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) { open_pod(mut s, requests) }
+    else if tui.matches_chord(tui.chord('r', 0), ev) && s.rows.len() > 0 {
+        s.shell = true
+        return .Quit
+    }
+    else if tui.matches_chord(tui.chord('m', 0), ev) { s.memory = true }
+    else if tui.matches_chord(tui.chord('c', 0), ev) { s.memory = false }
+    else { return .None }
+    .Redraw
+}
+
+priv fn find_row(rows: Vec<Row>, old: Row) -> Option<u64> {
+    for i in 0..rows.len() {
+        if rows[i].uid == old.uid && rows[i].pod == old.pod && rows[i].container == old.container {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn refresh(mut s: State, move rows: Vec<Row>, requests: std.sync.Channel<Target>) {
+    if s.rows.len() > 0 { s.cursor = find_row(rows, s.rows[s.cursor]) ?? 0 }
+    if s.opened is .Some(i) {
+        s.opened = find_row(rows, s.rows[i])
+        if s.opened is .Some(next) {
+            let row = rows[next]
+            if !row.pending && (s.rows[i].pending || row.restarts > s.rows[i].restarts) {
+                s.generation += 1
+                s.ended = false
+                s.pending = ""
+                select_target(requests, Target { generation: s.generation, pod: row.pod.clone(), container: row.container.clone() })
+            }
+        }
+        if s.opened.is_none() {
+            s.generation += 1
+            s.back = 0
+            s.logs = Vec.new()
+            s.pending = ""
+            s.notice = "Selected container disappeared"
+            select_target(requests, Target { generation: s.generation, pod: "", container: "" })
+        }
+    }
+    s.rows = move rows
+    apply_metrics(mut s.rows, s.metrics)
+    record_sample(mut s)
+}
+
+priv fn record_sample(mut s: State) {
+    if s.opened is .Some(i) {
+        if s.rows[i].reading is .Some(sample) {
+            if s.history.len() == 0 || s.history[s.history.len() - 1].timestamp != sample.timestamp {
+                s.history.push(sample.clone())
+                if s.history.len() > 20 { let _ = s.history.try_remove(0) }
+            }
+        }
+    }
+}
+
+priv fn update(mut s: State, move msg: Message, requests: std.sync.Channel<Target>) -> tui.Action {
+    match msg {
+        .Refresh { rows, now, version } => {
+            s.version = version
+            s.now = now
+            if s.notice == "Refresh failed. Showing previous data." { s.notice = "" }
+            refresh(mut s, move rows, requests)
+        }
+        .RefreshFailed => {
+            s.refresh_failures += 1
+            s.notice = "Refresh failed. Showing previous data."
+        }
+        .Metrics { samples, now, outcome, elapsed_ms } => {
+            s.metrics_calls += 1
+            if outcome != "ok" { s.metrics_failures += 1 }
+            s.metrics_status = "event=pod_metrics outcome=$outcome elapsed_ms=$elapsed_ms"
+            s.now = now
+            s.metrics = samples
+            apply_metrics(mut s.rows, s.metrics)
+            record_sample(mut s)
+        }
+        .EventLine { generation, text } => {
+            if generation != s.event_generation || s.page < 2 { return .None }
+            add_events(mut s.tabs[s.page - 2], text)
+        }
+        .EventEnd { generation, status } => {
+            if generation != s.event_generation || s.page < 2 { return .None }
+            s.tabs[s.page - 2].status = status
+        }
+        .Log { generation, text } => {
+            if generation != s.generation { return .None }
+            s.pending.push(text)
+            let parts = s.pending.split("\n")
+            for i in 0..parts.len() - 1 {
+                if parts[i].len() > 16384 { s.logs.push("[Long line truncated]") }
+                else { s.logs.push(parts[i].clone()) }
+            }
+            if s.back > 0 { s.back = std.num.min(s.back + parts.len() - 1, 499) }
+            s.pending = parts[parts.len() - 1].clone()
+            if s.logs.len() > 500 { s.logs = s.logs[s.logs.len() - 500..s.logs.len()].to_vec() }
+            if s.pending.len() > 16384 { s.pending = "[Long line truncated]" }
+        }
+        .End { generation } => {
+            if generation != s.generation { return .None }
+            s.ended = true
+        }
+    }
+    .Redraw
+}
+
+priv fn shell(context: str, scope: str, row: Row) -> bool needs { std.sys.Process } {
+    let current: Option<Vec<Row>> = try { snapshot(inventory(context, scope)?, "{}", scope)? }
+    let .Some(rows) = current else { return false }
+    if row.uid.is_empty() || find_row(rows, row).is_none() { return false }
+    let args = Vec.new<std.bytes.Bytes>()
+    for word in ["kubectl", "--context=$context", "--namespace=$scope", "exec", "-it",
+                 "--container=${row.container}", row.pod.clone(), "--", "/bin/sh"] {
+        let bytes = std.bytes.of_str(word)
+        args.push(std.bytes.Bytes.from_vec(move bytes))
+    }
+    let cmd = std.sys.RawCommand.new(move args)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Inherit
+    options.stdout = .Inherit
+    options.stderr = .Inherit
+    options.own_group = false
+    let result = try std.sys.run_raw_inherit(cmd, options)
+    result is .Ok(.Code { code: 0 })
+}
+
+priv fn session(mut state: State) -> i32 needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } {
+    let config = tui.RunConfig { title: "Kubeblood" }
+    let rt = tui.Runtime.new<Message>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Message>(32)
+    defer std.sync.Channel.release(move inbox)
+    let event_requests = std.sync.Channel.new<EventTarget>(1)
+    defer std.sync.Channel.release(move event_requests)
+    let requests = std.sync.Channel.new<Target>(1)
+    defer std.sync.Channel.release(move requests)
+    let waker = wake.waker()
+    let stop = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move stop)
+    let context = state.context.clone()
+    let scope = state.scope.clone()
+    let version = state.version.clone()
+    if state.opened is .Some(i) {
+        if !state.ended {
+            let row = state.rows[i]
+            state.generation += 1
+            state.logs = Vec.new()
+            state.pending = ""
+            state.back = 0
+            select_target(requests, Target {
+                generation: state.generation,
+                pod: row.pod.clone(), container: row.container.clone()
+            })
+        }
+    }
+    if state.page >= 2 { activate_page(mut state, state.page, event_requests) }
+    scope {
+        let refresh_worker = fork { watch_pods(context, scope, version, stop, inbox.sink(), waker) }
+        let metrics_worker = fork { poll_metrics(context, scope, stop, inbox.sink(), waker) }
+        let event_worker = fork { stream_events(context, scope, event_requests, inbox.sink(), waker) }
+        let worker = fork { stream_logs(context, scope, requests, inbox.sink(), waker) }
+        let result = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v => draw(s, mut v) },
+            { mut s, move msg => update(mut s, move msg, requests) },
+            { mut s, ev, _ => on_key(mut s, ev, requests, event_requests) },
+        )
+        stop.close()
+        event_requests.close()
+        requests.close()
+        inbox.close()
+        event_worker.join_ok()
+        worker.join_ok()
+        refresh_worker.join_ok()
+        metrics_worker.join_ok()
+        result
+    }
+}
+
+priv fn initial(scope: str, context: str) -> State needs { std.sys.Process } fails { std.sys.Nonzero, std.sys.IoError, std.json.Bad } {
+    let list = parse_inventory(inventory(context, scope)?, scope)?
+    State {
+        scope: scope.clone(), context: context.clone(), rows: list.rows.clone(), version: list.version.clone(), metrics: Map.new(), metrics_status: "pending", metrics_calls: 0, metrics_failures: 0, refresh_failures: 0,
+        cursor: 0, opened: .None, generation: 0, memory: false,
+        logs: Vec.new(), pending: "", ended: false, tabs: Vec.new(), page: 0, event_generation: 0, log_focus: false, shell: false, notice: "",
+        picker: .None, options: Vec.new(), choices: Vec.new(), query: "", choice: 0, history: Vec.new(), back: 0, now: std.time.Timestamp { ns: 0 }
+    }
+}
+
+pub fn launch(scope: str, context: str) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } fails { std.sys.Nonzero, std.sys.IoError, std.json.Bad } {
+    let state = initial(scope, context)?
+    loop {
+        if session(mut state) != 0 { return 1 }
+        if state.shell {
+            state.shell = false
+            let i = state.opened ?? state.cursor
+            let index = if state.rows[i].pod == state.rows[state.cursor].pod { i } else { state.cursor }
+            state.notice = ""
+            if !shell(state.context, state.scope, state.rows[index]) {
+                state.notice = "Shell failed. Check exec permission and /bin/sh."
+            }
+        } else if state.picker is .Some(namespaces) {
+            if state.choices.len() == 0 {
+                let options: Option<Vec<str>> = try choices(state.context, namespaces)
+                state.choices = options ?? Vec.new()
+                state.options = state.choices.clone()
+                state.choice = 0
+                if state.options.len() == 0 {
+                    state.notice = "Unable to list choices. Check permissions."
+                    state.picker = .None
+                }
+            } else {
+                let selected = state.options[state.choice]
+                let next_context = if namespaces { state.context.clone() } else { selected.clone() }
+                let next: Option<State> = try {
+                    let next_scope = if namespaces { selected.clone() } else { context_namespace(next_context)? }
+                    initial(next_scope, next_context)?
+                }
+                if next is .Some(fresh) { state = fresh }
+                else {
+                    state.picker = .None
+                    state.notice = "Cannot connect to selection."
+                }
+            }
+        } else { return 0 }
+    }
+}
+
+test "late log messages cannot leak into a new selection" {
+    let channel = std.sync.Channel.new<Target>(2)
+    defer std.sync.Channel.release(move channel)
+    let state = State {
+        scope: "demo", context: "test", rows: Vec.new(), version: "", metrics: Map.new(), metrics_status: "pending", metrics_calls: 0, metrics_failures: 0, refresh_failures: 0, cursor: 0, opened: .None,
+        generation: 2, memory: false, logs: Vec.new(), pending: "", ended: false,
+        tabs: Vec.new(), page: 0, event_generation: 0, log_focus: false, shell: false, notice: "", picker: .None, options: Vec.new(), choices: Vec.new(), query: "",
+        choice: 0, history: Vec.new(), back: 0, now: std.time.Timestamp { ns: 0 }
+    }
+    let _ = update(mut state, .Log { generation: 1, text: "old\n" }, channel)
+    let _ = update(mut state, .End { generation: 1 }, channel)
+    assert !state.ended
+    assert state.logs.len() == 0
+    let _ = update(mut state, .Log { generation: 2, text: "new" }, channel)
+    let _ = update(mut state, .Log { generation: 2, text: " line\n" }, channel)
+    assert state.logs.len() == 1
+    assert state.logs[0] == "new line"
+}
+
+test "a full selection queue retains the newest container" {
+    let requests = std.sync.Channel.new<Target>(1)
+    defer std.sync.Channel.release(move requests)
+    for i in 0..100 {
+        select_target(requests, Target { generation: i, pod: "p", container: "c" })
+    }
+    assert requests.len() == 1
+    assert requests.recv()?.generation == 99
+}
