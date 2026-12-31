@@ -45,50 +45,28 @@ priv fn amount(sample: Reading, memory: bool) -> Option<f64> {
     .Some(if memory { raw / 1048576.0 } else { raw * 1000.0 })
 }
 
-pub fn graph(history: Vec<Reading>, memory: bool, width: u64, height: u64) -> Vec<str> {
-    let lines = Vec.new<str>()
-    if width < 10 || height < 2 { return lines }
-    let count = std.num.min(history.len(), (width - 9) / 2)
-    if count < 2 { return lines }
-    let values = Vec.new<Option<f64>>()
-    let peak: f64 = 0.0
-    for i in history.len() - count..history.len() {
-        let sample = amount(history[i], memory)
-        values.push(sample)
-        if sample is .Some(value) {
-            if value > peak { peak = value }
-        }
-    }
-    let scale = if peak <= 1.0 { 1.0 } else { (peak.to_u64() + 1).to_f64() }
-    for y in 0..height {
-        let axis = (scale * (height - 1 - y).to_f64() / (height - 1).to_f64()).to_u64()
-        let label = "$axis"
-        let line = ""
-        if label.len() < 7 {
-            for i in 0..7 - label.len() { line.push(" ") }
-        }
-        line.push(label)
-        line.push(" │")
-        for sample in values {
-            if sample is .Some(value) {
-                let level = (value / scale * (height - 1).to_f64() + 0.5).to_u64()
-                line.push(if level == height - 1 - y { "● " } else { "  " })
-            } else { line.push("  ") }
-        }
-        lines.push(line)
-    }
-    lines
+// Convert a reading to whole display units: millicores for CPU, MiB for memory.
+// Missing or malformed quantities stay absent so the sparkline shows a gap.
+pub fn units(sample: Reading, memory: bool) -> Option<u64> {
+    let value = if memory { sample.memory.clone() } else { sample.cpu.clone() }
+    let .Some(raw) = quantity(value) else { return .None }
+    let scaled = if memory { raw / 1048576.0 } else { raw * 1000.0 }
+    if !(scaled >= 0.0 && scaled < 1e15) { return .None }
+    .Some(scaled.to_u64())
 }
 
-test "chart normalizes units and preserves missing samples" {
+test "readings convert to display units" {
     let history: Vec<Reading> = [
         Reading { cpu: "500m", memory: "512Ki", timestamp: "a", window: "15s" },
         Reading { cpu: "1000000000n", memory: "1Mi", timestamp: "b", window: "15s" },
         Reading { cpu: "-", memory: "-", timestamp: "c", window: "15s" }
     ]
-    assert graph(history, false, 32, 5)[0].contains("●")
-    assert graph(history, true, 32, 5)[2].contains("●")
-    assert graph(history, false, 32, 5)[4].ends_with("      ")
+    assert units(history[0], false) == .Some(500)
+    assert units(history[0], true) == .Some(0)
+    assert units(history[1], false) == .Some(1000)
+    assert units(history[1], true) == .Some(1)
+    assert units(history[2], false) == .None
+    assert units(history[2], true) == .None
 }
 
 test "history survives selection and ignores repeated timestamps" {

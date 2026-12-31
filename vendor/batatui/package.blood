@@ -1,0 +1,7 @@
+Package {
+    name: "batatui"
+    version: "0.1.1"
+    src: "src"
+    entry: "batatui.main"
+    ffi: Ffi {}
+}

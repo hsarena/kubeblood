@@ -48,8 +48,8 @@ pub fn stream_events(requests: std.sync.Channel<EventTarget>,
     }
 }
 
-pub fn add_events(mut tab: EventTab, text: str) {
-    tab.pending.push(text)
+pub fn add_events(mut tab: EventTab, move text: str) {
+    tab.pending.push(safe(move text))
     let parts = tab.pending.split("\n")
     for i in 0..parts.len() - 1 {
         if parts[i].len() > 16384 { continue }
@@ -64,23 +64,10 @@ pub fn add_events(mut tab: EventTab, text: str) {
     }
 }
 
-pub fn draw_events(tab: EventTab, mut v: tui.View<Message>) {
-    let size = v.height().to_u64() / 2
-    let start = if tab.cursor + 4 >= size { tab.cursor } else { 0 }
-    v.col(tui.Box { width: .Fill, height: .Fill, border: .Single }) { mut v =>
-        v.text_untrusted(" Events [${tab.label}]   ${tab.status}", .{ bold: true })
-        v.text(" LAST SEEN    NAMESPACE    TYPE    OBJECT    REASON    MESSAGE", .{ dim: true })
-        for i in start..tab.lines.len() {
-            if i - start + 4 >= size { break }
-            v.text_untrusted(tab.lines[i], .{ reverse: i == tab.cursor, width: .Fill })
-        }
-    }
-    v.col(tui.Box { width: .Fill, height: .Fill, border: .Single }) { mut v =>
-        v.text(" Event details", .{ bold: true })
-        if tab.cursor < tab.lines.len() {
-            v.text_untrusted(tab.lines[tab.cursor], .{ width: .Fill, wrap: true })
-        }
-    }
+// The events page is drawn by ui.blood with batatui widgets; this module only
+// owns the tab state and the kubectl event stream.
+pub fn event_status_line(tab: EventTab) -> str {
+    " Events [${tab.label}]   ${tab.status}"
 }
 
 test "event requests preserve the selected scope" {

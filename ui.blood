@@ -1,5 +1,8 @@
 namespace kubeblood
 
+// The terminal event loop owns the batatui Terminal and drives all rendering.
+// Workers stay decoupled: they send Message values into `inbox` and wake the
+// loop, so the UI thread never blocks on kubectl.
 pub struct Target {
     context: str
     scope: str
@@ -60,7 +63,62 @@ priv struct State {
     metrics_failures: u64
     refresh_failures: u64
     version: str
+    // Set when a reconnect replaced the whole inventory: the next frame must
+    // repaint every cell so titles render contiguously instead of as a sparse
+    // diff against the previous namespace's dashboard.
+    repaint: bool
+    // Set once the terminal answers the OSC 11 background probe: colors adapt
+    // to a light background instead of assuming the default dark one.
+    light: bool
 }
+
+// ---------- palette ----------
+// A compact Blood-inspired palette that adapts to terminals reporting a light
+// background. Library widgets inherit caller colors, so these styles are the
+// single source of truth for the dashboard's look.
+
+@derive(Copy)
+priv struct Theme {
+    accent: batatui.Color
+    ok: batatui.Color
+    warn: batatui.Color
+    danger: batatui.Color
+    muted: batatui.Color
+    title: batatui.Color
+    border: batatui.Color
+    selected_bg: batatui.Color
+    selected_fg: batatui.Color
+}
+
+priv fn dark_theme() -> Theme {
+    Theme {
+        accent: batatui.Color.Rgb(0xe3, 0x26, 0x46)
+        ok: batatui.Color.Rgb(0x6a, 0xb0, 0x4f)
+        warn: batatui.Color.Rgb(0xe0, 0xa6, 0x3e)
+        danger: batatui.Color.Rgb(0xf0, 0x47, 0x6a)
+        muted: batatui.Color.Rgb(0x9a, 0x8b, 0x99)
+        title: batatui.Color.Rgb(0xff, 0xee, 0xe2)
+        border: batatui.Color.Rgb(0x5c, 0x3a, 0x49)
+        selected_bg: batatui.Color.Rgb(0x81, 0x13, 0x31)
+        selected_fg: batatui.Color.Rgb(0xff, 0xee, 0xe2)
+    }
+}
+
+priv fn light_theme() -> Theme {
+    Theme {
+        accent: batatui.Color.Rgb(0x8a, 0x12, 0x30)
+        ok: batatui.Color.Rgb(0x2e, 0x7d, 0x32)
+        warn: batatui.Color.Rgb(0x9a, 0x6b, 0x0f)
+        danger: batatui.Color.Rgb(0xc6, 0x28, 0x38)
+        muted: batatui.Color.Rgb(0x6d, 0x5b, 0x66)
+        title: batatui.Color.Rgb(0x2a, 0x11, 0x1c)
+        border: batatui.Color.Rgb(0xb9, 0x9a, 0xa5)
+        selected_bg: batatui.Color.Rgb(0xf3, 0xc9, 0xd2)
+        selected_fg: batatui.Color.Rgb(0x2a, 0x11, 0x1c)
+    }
+}
+
+// ---------- helpers ----------
 
 priv fn age(created: Option<std.time.Timestamp>, now: std.time.Timestamp) -> str {
     let .Some(start) = created else { return "-" }
@@ -72,177 +130,379 @@ priv fn age(created: Option<std.time.Timestamp>, now: std.time.Timestamp) -> str
     "${seconds}s"
 }
 
-priv fn draw_picker(s: State, mut v: tui.View<Message>, namespaces: bool) {
-    let theme = v.theme()
-    let width = std.num.min(v.width(), if namespaces { 52u16 } else { 78u16 })
-    let height = std.num.min(v.height(), 17u16)
-    let compact = height < 10
-    let padding = if compact { tui.Insets.all(0) } else { tui.Insets.all(1) }
-    let overhead: u16 = if compact { 5 } else { 7 }
-    let available = if height > overhead { (height - overhead).to_u64() } else { 1 }
-    let first = if s.choice >= available { s.choice + 1 - available } else { 0 }
-    v.overlay("picker", tui.Overlay {
-        anchor: .Center, width: .Fixed { cells: width }, height: .Fixed { cells: height },
-        border: .Rounded, border_color: theme.accent.foreground,
-        background: theme.overlay, backdrop: false, padding
-    }) { mut v =>
-        v.text(if namespaces { "Namespaces" } else { "Contexts" }, .{ bold: true, foreground: theme.accent.foreground })
-        v.text_untrusted("Filter: ${s.query}▏", .{ width: .Fill, bold: true })
-        v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-            if s.loading { v.text("Loading…", .{ foreground: theme.quiet.foreground }) }
-            else if s.choices.len() == 0 { v.text("Type a namespace to connect", .{ foreground: theme.warn.foreground }) }
-            else if s.options.len() == 0 { v.text("No matches", .{ foreground: theme.warn.foreground }) }
-            for i in first..s.options.len() {
-                if i - first >= available { break }
-                let selected = i == s.choice
-                let prefix = if selected { "› " } else { "  " }
-                let name = s.options[i]
-                let current = if namespaces { name == s.scope } else { name == s.context }
-                let suffix = if current { "  ✓" } else { "" }
-                let ink = if selected { theme.accent.foreground } else if current { theme.ok.foreground } else { ui.tokens.PackedColor.default() }
-                v.text_untrusted("$prefix$name$suffix", .{
-                    width: .Fill, foreground: ink, bold: selected,
-                    background: if selected { theme.selected } else { theme.overlay }
-                })
-            }
-        }
-        if s.switching {
-            v.text("Connecting…", .{ foreground: theme.accent.foreground, bold: true })
-        } else if !s.notice.is_empty() {
-            v.text(s.notice, .{ foreground: theme.danger.foreground })
-        } else {
-            v.text("↑↓ Select   Enter Connect   Esc Cancel", .{ foreground: theme.quiet.foreground })
-        }
+// Parse a Kubernetes CPU/memory quantity into a number of millicores or MiB.
+// The conversion lives in chart.blood next to the sample history.
+
+// ---------- rendering ----------
+
+// Build the tab bar line with batatui Tabs-like styling but as a Line of spans,
+// showing the keybinds of the active page on the right.
+priv fn render_tabs(mut f: batatui.Frame, s: State, t: Theme, area: batatui.Rect) {
+    let titles: Vec<batatui.Line> = []
+    titles.push(batatui.rich([batatui.span(" Pods ", if s.page == 0 {
+        batatui.Style { fg: t.selected_fg, bg: t.accent, add: batatui.BOLD }
+    } else { batatui.Style { fg: t.muted } })]))
+    titles.push(batatui.rich([batatui.span(" Debug ", if s.page == 1 {
+        batatui.Style { fg: t.selected_fg, bg: t.accent, add: batatui.BOLD }
+    } else { batatui.Style { fg: t.muted } })]))
+    for i in 0..s.tabs.len() {
+        let label = " ${i + 3}:Events ${s.tabs[i].label} "
+        titles.push(batatui.rich([batatui.span(label, if s.page == i + 2 {
+            batatui.Style { fg: t.selected_fg, bg: t.accent, add: batatui.BOLD }
+        } else { batatui.Style { fg: t.muted } })]))
     }
+    let tabs = batatui.Tabs {
+        titles: move titles
+        selected: .Some(s.page)
+        divider: batatui.span("│", batatui.Style { fg: t.border })
+        style: batatui.Style {}
+        highlight: batatui.Style {}
+    }
+    f.render_widget(tabs, area)
 }
 
-priv fn draw(mut s: State, mut v: tui.View<Message>) {
-    draw_dashboard(mut s, mut v)
-    if s.picker is .Some(namespaces) { draw_picker(s, mut v, namespaces) }
+priv fn status_color(phase: str, t: Theme) -> batatui.Color {
+    if phase == "Running" { t.ok }
+    else if phase == "Succeeded" || phase == "Completed" { t.muted }
+    else if phase == "Pending" || phase == "Terminating" { t.warn }
+    else { t.danger }
 }
 
-priv fn draw_dashboard(mut s: State, mut v: tui.View<Message>) {
-    let theme = v.theme()
-    let accent = theme.accent.foreground
-    let muted = theme.quiet.foreground
-    s.size = shell_size(v.width().to_u32(), v.height().to_u32())
-    if s.shell {
-        v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-            v.text_untrusted(" Shell [${s.shell_title}]   Ctrl+Z Close", .{ foreground: accent, bold: true, width: .Fill })
-            v.col(tui.Box { width: .Fill, height: .Fill, border: .Rounded, border_color: theme.border }) { mut v =>
-                for i in 0..s.shell_lines.len() {
-                    let line = s.shell_lines[i]
-                    v.text_untrusted(line, .{ width: .Fill })
+// The pods pane: a batatui Table with pod / status / age columns. One row per
+// pod's first container keeps the existing navigation semantics.
+priv fn render_pods(mut f: batatui.Frame, s: State, t: Theme, area: batatui.Rect) {
+    let block = batatui.Block {
+        title: " Pods [${s.scope}] "
+        kind: .Rounded
+        border_style: batatui.Style { fg: if s.log_focus { t.border } else { t.accent } }
+        style: batatui.Style {}
+    }
+    f.render_widget(block, area)
+    let inner = block.inner(area)
+    let header = batatui.Row {}
+    header.cells.push(batatui.TableCell { content: batatui.text("NAME") })
+    header.cells.push(batatui.TableCell { content: batatui.text("STATUS") })
+    header.cells.push(batatui.TableCell { content: batatui.text("RESTARTS") })
+    header.cells.push(batatui.TableCell { content: batatui.text("AGE") })
+    header.style = batatui.Style { fg: t.muted, add: batatui.BOLD }
+    let rows: Vec<batatui.Row> = []
+    let selected_rows: Vec<u64> = []
+    for i in 0..s.rows.len() {
+        if i > 0 && s.rows[i - 1].pod == s.rows[i].pod { continue }
+        let row = s.rows[i]
+        let line = batatui.row([row.pod.clone(), " ${row.phase}", " ${row.restarts}", " ${age(row.created, s.now)}"])
+        let active = i == s.cursor
+        line.style = if active {
+            batatui.Style { fg: t.selected_fg, bg: t.selected_bg, add: batatui.BOLD }
+        } else { batatui.Style { fg: if row.phase == "Running" { t.title } else { status_color(row.phase, t) } } }
+        rows.push(line)
+        selected_rows.push(i)
+    }
+    let table = batatui.Table {
+        rows: move rows
+        header: .Some(header)
+        widths: [.Fill(1), .Length(14), .Length(10), .Length(7)]
+        column_spacing: 1
+        row_highlight: batatui.Style {}
+        symbol: batatui.Span { content: "" }
+        spacing: .Never
+    }
+    f.render_stateful_widget(table, inner, mut pod_selection(s))
+}
+
+// Map the pod cursor onto a table row index (rows skip repeat containers).
+priv fn pod_row_index(s: State) -> Option<u64> {
+    let index: u64 = 0
+    for i in 0..s.rows.len() {
+        if i > 0 && s.rows[i - 1].pod == s.rows[i].pod { continue }
+        if i == s.cursor { return .Some(index) }
+        index += 1
+    }
+    .None
+}
+
+priv fn pod_selection(s: State) -> batatui.Selection {
+    // The table's Selection clamps the offset at render time so the selected
+    // row stays visible; no separate scroll bookkeeping is needed.
+    batatui.Selection { selected: pod_row_index(s), offset: 0 }
+}
+
+// The resources pane: current value, a batatui Sparkline of the sample history
+// and the latest reading's metadata.
+priv fn render_resources(mut f: batatui.Frame, s: State, t: Theme, area: batatui.Rect) {
+    let block = batatui.Block {
+        title: " Resources "
+        kind: .Rounded
+        border_style: batatui.Style { fg: t.accent }
+    }
+    f.render_widget(block, area)
+    let inner = block.inner(area)
+    let chip_style = batatui.Style { fg: t.selected_fg, bg: t.selected_bg, add: batatui.BOLD }
+    let cpu_chip = batatui.span(" C:CPU ", if !s.memory { chip_style } else { batatui.Style { fg: t.muted } })
+    let mem_chip = batatui.span(" M:Memory ", if s.memory { chip_style } else { batatui.Style { fg: t.muted } })
+    let y = inner.y
+    f.render_widget(batatui.rich([cpu_chip, mem_chip, batatui.plain("  ")]), batatui.rect(inner.x, y, inner.w, 1))
+    y += 1
+    if s.opened is .Some(i) {
+        let row = s.rows[i]
+        f.render_widget(batatui.text(" ${row.pod} / ${row.container}"), batatui.rect(inner.x, y, inner.w, 1))
+        y += 1
+        if row.reading is .Some(sample) {
+            let value = if s.memory { sample.memory.clone() } else { sample.cpu.clone() }
+            let unit = if s.memory { "MiB" } else { "millicores" }
+            let ink = if s.memory { t.ok } else { t.accent }
+            f.render_widget(batatui.rich([
+                batatui.span(" $value", batatui.Style { fg: ink, add: batatui.BOLD })
+                batatui.span("  ·  ${readings(s.history, row).len()} samples  ·  $unit", batatui.Style { fg: t.muted })
+            ]), batatui.rect(inner.x, y, inner.w, 1))
+            y += 1
+            let history = readings(s.history, row)
+            if history.len() < 2 {
+                f.render_widget(batatui.text(" Waiting for the next sample…"), batatui.rect(inner.x, y, inner.w, 1))
+            } else if y < inner.bottom() {
+                let chart_height = if inner.bottom() - y > 3 { inner.bottom() - y - 3 } else { 1 }
+                let data: Vec<batatui.SparklineBar> = []
+                for reading in history {
+                    data.push(batatui.SparklineBar { value: units(reading, s.memory), style: batatui.Style { fg: ink } })
+                }
+                let spark = batatui.Sparkline {
+                    data: move data
+                    symbols: .NineLevels
+                    style: batatui.Style { fg: ink }
+                }
+                f.render_widget(spark, batatui.rect(inner.x, y, inner.w, chart_height))
+                y += chart_height
+                if y < inner.bottom() {
+                    let stamp: Option<std.time.Timestamp> = try std.time.parse_rfc3339(sample.timestamp)
+                    f.render_widget(batatui.text(" Sample ${sample.timestamp} ${age(stamp, s.now)} ago · window ${sample.window}"), batatui.rect(inner.x, y, inner.w, 1))
                 }
             }
-            v.text_untrusted(" ${s.context}", .{ foreground: muted, width: .Fill })
+        } else {
+            f.render_widget(batatui.text(" Metrics unavailable"), batatui.rect(inner.x, y, inner.w, 1))
         }
-        return
+    } else {
+        f.render_widget(batatui.text(" Select a pod and press Enter"), batatui.rect(inner.x, y, inner.w, 1))
     }
-    if s.page != 0 {
-        v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-            v.text_untrusted(tabs_title(s), .{ foreground: accent, bold: true, width: .Fill })
-            if s.page == 1 {
-                v.text(" Debug", .{ bold: true })
-                v.text(" Containers: ${s.rows.len()} · Logs: ${s.logs.len()} lines · Series: ${s.history.len()}")
-                v.text_untrusted(" Inventory version: ${s.version}   ${s.notice}")
-                v.text(" pod_refresh_failures=${s.refresh_failures}")
-                v.text(" metrics_calls=${s.metrics_calls} metrics_failures=${s.metrics_failures}")
-                v.text(" ${s.metrics_status}")
-            } else { draw_events(s.tabs[s.page - 2], mut v) }
-        }
-        return
+}
+
+// The logs pane: a wrapping batatui Paragraph over the visible log window with a
+// Scrollbar on the right while browsing the retained tail.
+priv fn render_logs(mut f: batatui.Frame, s: State, t: Theme, area: batatui.Rect) {
+    let open = s.opened.is_some()
+    let title = if open {
+        let i = s.opened ?? 0
+        let row = s.rows[i]
+        let status = if row.pending { "Waiting for container" } else if s.back > 0 { "Paused · End resumes" } else if s.ended { "Stopped" } else { "Following" }
+        " Logs [${row.container}] · $status "
+    } else { " Logs " }
+    let block = batatui.Block {
+        title: title
+        kind: .Rounded
+        border_style: batatui.Style { fg: if s.log_focus { t.accent } else { t.border } }
     }
-    let visible = v.height().to_u64() / 2
-    let pod_start = s.cursor
-    let before: u64 = 0
-    let pos = s.cursor
-    while pos > 0 && before + 5 < visible {
-        pos -= 1
-        if pos > 0 && s.rows[pos - 1].pod == s.rows[pos].pod { continue }
-        before += 1
-        pod_start = pos
+    f.render_widget(block, area)
+    let inner = block.inner(area)
+    if !open || s.opened.is_none() {
+        f.render_widget(batatui.text(" Select a pod and press Enter to follow its logs"), inner)
+        return
     }
     let log_end = s.logs.len() - s.back
     let log_start = log_end
-    let width = v.width().to_u64()
-    let used: u64 = 4
-    while log_start > 0 && width > 4 && used < visible {
+    let width = if inner.w > 4 { inner.w - 4 } else { 1 }
+    let used: u64 = 0
+    while log_start > 0 && used < inner.h {
         let line = s.logs[log_start - 1]
-        used += 1 + line.len() / (width - 4)
+        used += 1 + batatui.width(line) / width
         log_start -= 1
     }
-    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-        v.text_untrusted(tabs_title(s), .{ foreground: accent, bold: true, width: .Fill })
-        v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-            v.col(tui.Box { width: .Fill, height: .Fill, border: .Rounded, border_color: theme.border }) { mut v =>
-                v.text(" Pods [${s.scope}]", .{ bold: true, foreground: if s.log_focus { muted } else { accent } })
-                v.row(tui.Box { width: .Fill }) { mut v =>
-                    v.text("  NAME", .{ width: .Fill, foreground: muted })
-                    v.text(" STATUS", .{ width: .Fixed { cells: 14 }, foreground: muted })
-                    v.text(" AGE", .{ width: .Fixed { cells: 7 }, foreground: muted })
-                }
-                if s.rows.len() == 0 { v.text(" No pods") }
-                v.scroll("pods", tui.Scroll { width: .Fill, height: .Fill, offset_y: 0 }) { mut v =>
-                    let shown: u64 = 0
-                    for i in pod_start..s.rows.len() {
-                        let row = s.rows[i]
-                        if i > 0 && s.rows[i - 1].pod == row.pod { continue }
-                        if shown + 4 >= visible { break }
-                        shown += 1
-                        let active = i == s.cursor
-                        let mark = if active { "› " } else { "  " }
-                        let status = if row.phase == "Running" { theme.ok.foreground } else if row.phase == "Succeeded" || row.phase == "Completed" { muted } else if row.phase == "Pending" || row.phase == "Terminating" { theme.warn.foreground } else { theme.danger.foreground }
-                        v.row(tui.Box { width: .Fill, background: if active { theme.selected } else { ui.tokens.PackedColor.default() } }) { mut v =>
-                            v.text("$mark${row.pod}", .{ width: .Fill, bold: active, foreground: if active { accent } else { ui.tokens.PackedColor.default() } })
-                            v.text(" ${row.phase}", .{ width: .Fixed { cells: 14 }, foreground: status })
-                            v.text(" ${age(row.created, s.now)} ", .{ width: .Fixed { cells: 7 }, foreground: muted })
-                        }
-                    }
-                }
-            }
-            v.col(tui.Box { width: .Fill, height: .Fill, border: .Rounded, border_color: theme.border }) { mut v =>
-                v.text(" Resources", .{ bold: true, foreground: accent })
-                v.row(tui.Box { width: .Fill }) { mut v =>
-                    v.text(" C:CPU  ", .{ bold: !s.memory, foreground: if s.memory { muted } else { accent } })
-                    v.text(" M:Memory ", .{ bold: s.memory, foreground: if s.memory { theme.ok.foreground } else { muted } })
-                }
-                if s.opened is .Some(i) {
-                    let row = s.rows[i]
-                    v.text(" ${row.pod} / ${row.container}", .{ bold: true })
-                    if row.reading is .Some(sample) {
-                        let value = if s.memory { sample.memory.clone() } else { sample.cpu.clone() }
-                        let history = readings(s.history, row)
-                        let unit = if s.memory { "MiB" } else { "millicores" }
-                        v.text(" $value    ${history.len()} samples    $unit", .{ bold: true, foreground: if s.memory { theme.ok.foreground } else { accent } })
-                        if history.len() < 2 { v.text(" Waiting for the next sample…", .{ dim: true }) }
-                        else {
-                            let height = if visible > 8 { visible - 8 } else { 2 }
-                            for line in graph(history, s.memory, width / 2, height) {
-                                v.text(line, .{ foreground: if s.memory { theme.ok.foreground } else { accent } })
-                            }
-                        }
-                        let stamp: Option<std.time.Timestamp> = try std.time.parse_rfc3339(sample.timestamp)
-                        v.text(" Sample  ${sample.timestamp}  ${age(stamp, s.now)} ago", .{ dim: true })
-                        v.text(" Window  ${sample.window}", .{ dim: true })
-                    } else { v.text(" Metrics unavailable") }
-                } else { v.text(" Select a pod and press Enter") }
-            }
+    let lines: Vec<batatui.Line> = []
+    for line in s.logs[log_start..log_end] { lines.push(batatui.line(line)) }
+    if s.back == 0 && !s.pending.is_empty() { lines.push(batatui.line("${s.pending}▏")) }
+    let paragraph = batatui.Paragraph {
+        content: batatui.Text { lines: move lines }
+        wrap: true
+        scroll_y: 0
+    }
+    let bar_space = if s.back > 0 && inner.w > 2 { 1 } else { 0 }
+    f.render_widget(paragraph, batatui.rect(inner.x, inner.y, inner.w - bar_space, inner.h))
+    if bar_space > 0 && s.logs.len() > 0 {
+        let state = batatui.ScrollbarState {
+            length: s.logs.len()
+            position: if s.logs.len() > s.back { s.logs.len() - s.back } else { 0 }
+            viewport: inner.h
         }
-        v.col(tui.Box { width: .Fill, height: .Fill, border: .Rounded, border_color: theme.border }) { mut v =>
-            if s.opened is .Some(i) {
-                let row = s.rows[i]
-                let status = if row.pending { "Waiting for container" } else if s.back > 0 { "Paused · End resumes" } else if s.ended { "Stopped" } else { "Following" }
-                v.text(" Logs [${row.container}]  $status", .{ bold: true, foreground: if s.log_focus { accent } else { theme.title.foreground } })
-                v.scroll("logs", tui.Scroll { width: .Fill, height: .Fill, offset_y: 0 }) { mut v =>
-                    for line in s.logs[log_start..log_end] { v.text_untrusted(line, .{ width: .Fill, wrap: true }) }
-                    if s.back == 0 { v.text_untrusted(s.pending, .{ width: .Fill, wrap: true }) }
-                }
-            } else { v.text(" Logs", .{ bold: true, foreground: muted }) }
-        }
-        v.text_untrusted(" ${s.context}   ${s.notice}", .{ foreground: if s.notice.is_empty() { muted } else { theme.warn.foreground }, width: .Fill })
+        f.render_stateful_widget(batatui.Scrollbar {}, batatui.rect(inner.right() - 1, inner.y, 1, inner.h), mut state)
     }
 }
+
+priv fn render_shell(mut f: batatui.Frame, s: State, t: Theme, area: batatui.Rect) {
+    let block = batatui.Block {
+        title: " Shell [${s.shell_title}] "
+        kind: .Rounded
+        border_style: batatui.Style { fg: t.accent }
+        bottom_titles: [batatui.line(" Ctrl+Z Close ")]
+    }
+    f.render_widget(block, area)
+    let inner = block.inner(area)
+    let lines: Vec<batatui.Line> = []
+    let start = if s.shell_lines.len() > inner.h { s.shell_lines.len() - inner.h } else { 0 }
+    for i in start..s.shell_lines.len() { lines.push(batatui.line(s.shell_lines[i])) }
+    let paragraph = batatui.Paragraph { content: batatui.Text { lines: move lines } }
+    f.render_widget(paragraph, inner)
+}
+
+// Debug tab: local counters and metrics request status.
+priv fn render_debug(mut f: batatui.Frame, s: State, t: Theme, area: batatui.Rect) {
+    let block = batatui.Block { title: " Debug ", kind: .Rounded, border_style: batatui.Style { fg: t.accent } }
+    f.render_widget(block, area)
+    let inner = block.inner(area)
+    let lines: Vec<batatui.Line> = []
+    lines.push(batatui.line(" Containers: ${s.rows.len()}  ·  Logs: ${s.logs.len()} lines  ·  Series: ${s.history.len()}"))
+    lines.push(batatui.line(" Inventory version: ${s.version}"))
+    lines.push(batatui.line(" pod_refresh_failures=${s.refresh_failures}"))
+    lines.push(batatui.line(" metrics_calls=${s.metrics_calls}  metrics_failures=${s.metrics_failures}"))
+    lines.push(batatui.line(" ${s.metrics_status}"))
+    if !s.notice.is_empty() { lines.push(batatui.rich([batatui.span(s.notice, batatui.Style { fg: t.warn })])) }
+    let paragraph = batatui.Paragraph { content: batatui.Text { lines: move lines } }
+    f.render_widget(paragraph, inner)
+}
+
+// Events page: the stream above and the selected event's detail below.
+priv fn render_events(mut f: batatui.Frame, s: State, t: Theme, area: batatui.Rect) {
+    if s.page < 2 || s.page - 2 >= s.tabs.len() { return }
+    let tab = s.tabs[s.page - 2]
+    let areas = batatui.split(area, .Vertical, [.Fill(2), .Length(6)], 0)
+    let list_area = areas[0]
+    let detail_area = areas[1]
+    let block = batatui.Block {
+        title: " Events [${tab.label}] · ${tab.status} "
+        kind: .Rounded
+        border_style: batatui.Style { fg: t.accent }
+    }
+    f.render_widget(block, list_area)
+    let inner = block.inner(list_area)
+    let lines: Vec<batatui.Line> = []
+    let header = batatui.text(" LAST SEEN   NAMESPACE   TYPE   OBJECT   REASON   MESSAGE")
+    let height = inner.h
+    if inner.h > 0 {
+        f.render_widget(batatui.Paragraph { content: header, style: batatui.Style { fg: t.muted, add: batatui.BOLD } }, batatui.rect(inner.x, inner.y, inner.w, 1))
+        height = inner.h - 1
+    }
+    let start = if tab.cursor + 4 >= height { tab.cursor } else { 0 }
+    for i in start..tab.lines.len() {
+        if i - start + 1 >= height { break }
+        lines.push(batatui.rich([batatui.span(tab.lines[i], if i == tab.cursor {
+            batatui.Style { fg: t.selected_fg, bg: t.selected_bg }
+        } else { batatui.Style {} })]))
+    }
+    let paragraph = batatui.Paragraph { content: batatui.Text { lines: move lines } }
+    f.render_widget(paragraph, batatui.rect(inner.x, inner.y + 1, inner.w, height))
+    let detail = batatui.Block { title: " Event details ", kind: .Rounded, border_style: batatui.Style { fg: t.border } }
+    f.render_widget(detail, detail_area)
+    let detail_inner = detail.inner(detail_area)
+    let detail_lines: Vec<batatui.Line> = []
+    if tab.cursor < tab.lines.len() { detail_lines.push(batatui.line(tab.lines[tab.cursor])) }
+    let detail_paragraph = batatui.Paragraph { content: batatui.Text { lines: move detail_lines }, wrap: true }
+    f.render_widget(detail_paragraph, detail_inner)
+}
+
+// The centered namespace/context picker, drawn last so it overlays the dashboard.
+priv fn render_picker(mut f: batatui.Frame, s: State, t: Theme, namespaces: bool) {
+    let screen = f.buffer.area
+    let width = std.num.min(screen.w, if namespaces { 54u64 } else { 78u64 })
+    let height = std.num.min(screen.h, 15u64)
+    let area = screen.centered(width, height)
+    f.render_widget(batatui.Clear {}, area)
+    let block = batatui.Block {
+        title: if namespaces { " Namespaces " } else { " Contexts " }
+        kind: .Rounded
+        border_style: batatui.Style { fg: t.accent, add: batatui.BOLD }
+    }
+    f.render_widget(block, area)
+    let inner = block.inner(area)
+    f.render_widget(batatui.rich([
+        batatui.span("Filter: ", batatui.Style { fg: t.muted })
+        batatui.span("${s.query}▏", batatui.Style { add: batatui.BOLD })
+    ]), batatui.rect(inner.x, inner.y, inner.w, 1))
+    let list_height = if inner.h > 4 { inner.h - 4 } else { 1 }
+    let lines: Vec<batatui.Line> = []
+    let first = if s.choice >= list_height { s.choice + 1 - list_height } else { 0 }
+    if s.loading {
+        lines.push(batatui.rich([batatui.span("Loading…", batatui.Style { fg: t.muted })]))
+    } else if s.choices.len() == 0 {
+        lines.push(batatui.rich([batatui.span("Type a namespace to connect", batatui.Style { fg: t.warn })]))
+    } else if s.options.len() == 0 {
+        lines.push(batatui.rich([batatui.span("No matches", batatui.Style { fg: t.warn })]))
+    } else {
+        for i in first..s.options.len() {
+            if i - first >= list_height { break }
+            let selected = i == s.choice
+            let current = if namespaces { s.options[i] == s.scope } else { s.options[i] == s.context }
+            let suffix = if current { " ✓" } else { "" }
+            let style = if selected {
+                batatui.Style { fg: t.selected_fg, bg: t.selected_bg, add: batatui.BOLD }
+            } else if current { batatui.Style { fg: t.ok } } else { batatui.Style {} }
+            lines.push(batatui.rich([batatui.span(" ${s.options[i]}$suffix", style)]))
+        }
+    }
+    let items: Vec<batatui.Text> = []
+    for item in lines { items.push(batatui.Text { lines: [item.clone()] }) }
+    let list = batatui.List { items: move items }
+    f.render_widget(list, batatui.rect(inner.x, inner.y + 2, inner.w, list_height))
+    let footer = if s.switching {
+        batatui.rich([batatui.span(" Connecting… ", batatui.Style { fg: t.accent, add: batatui.BOLD })])
+    } else if !s.notice.is_empty() {
+        batatui.rich([batatui.span(" ${s.notice} ", batatui.Style { fg: t.danger })])
+    } else {
+        batatui.rich([batatui.span(" ↑↓ Select   Enter Connect   Esc Cancel ", batatui.Style { fg: t.muted })])
+    }
+    f.render_widget(footer, batatui.rect(inner.x, inner.bottom() - 1, inner.w, 1))
+}
+
+// Compose one frame of the dashboard.
+priv fn draw(mut s: State, mut f: batatui.Frame) {
+    let t = if s.light { light_theme() } else { dark_theme() }
+    let screen = f.buffer.area
+    if s.shell {
+        render_shell(mut f, s, t, screen)
+        return
+    }
+    // Tab bar and footer frame the page content.
+    let rows_bar = batatui.split(screen, .Vertical, [.Length(1), .Fill(1)], 0)
+    let bar = rows_bar[0]
+    let body = rows_bar[1]
+    let rows_content = batatui.split(body, .Vertical, [.Fill(1), .Length(1)], 0)
+    let content = rows_content[0]
+    let footer = rows_content[1]
+    render_tabs(mut f, s, t, bar)
+    if s.page == 1 {
+        render_debug(mut f, s, t, content)
+    } else if s.page >= 2 {
+        render_events(mut f, s, t, content)
+    } else {
+        let half = if content.h > 1 { content.h / 2 } else { 1 }
+        let split_rows = batatui.split(content, .Vertical, [.Length(half), .Fill(1)], 0)
+        let top = split_rows[0]
+        let bottom = split_rows[1]
+        let split_cols = batatui.split(top, .Horizontal, [.Fill(3), .Fill(2)], 1)
+        let pods = split_cols[0]
+        let resources = split_cols[1]
+        render_pods(mut f, s, t, pods)
+        render_resources(mut f, s, t, resources)
+        render_logs(mut f, s, t, bottom)
+    }
+    let notice_style = if s.notice.is_empty() { batatui.Style { fg: t.muted } } else { batatui.Style { fg: t.warn } }
+    let hint = if s.page == 0 {
+        " ${s.context}   Enter Open  N Namespace  L Context  E Events  R Shell  C CPU  M Memory  Q Quit"
+    } else { " ${s.context}   ← → Switch  Ctrl+Z Close  Q Quit" }
+    f.render_widget(batatui.rich([
+        batatui.span(s.notice, notice_style)
+        batatui.span(hint, batatui.Style { fg: t.muted })
+    ]), footer)
+    if s.picker is .Some(namespaces) { render_picker(mut f, s, t, namespaces) }
+}
+
+// ---------- input and update ----------
 
 priv fn select_next(mut s: State, forward: bool) {
     if s.rows.len() == 0 { return }
@@ -287,14 +547,6 @@ priv fn open_pod(mut s: State, requests: std.sync.Channel<Target>) {
     s.ended = row.pending
     let pod = if row.pending { "" } else { row.pod.clone() }
     select_target(requests, Target { context: s.context.clone(), scope: s.scope.clone(), generation: s.generation, pod, container: row.container.clone() })
-}
-
-priv fn tabs_title(s: State) -> str {
-    let title = " 1:Pods  2:Debug"
-    for i in 0..s.tabs.len() { title.push("  ${i + 3}:Events ${s.tabs[i].label}") }
-    if s.page == 0 { title.push("   Enter Open  N Namespace  L Context  E Events  R Shell  C CPU  M Memory  Q Quit") }
-    else { title.push("   ← → Switch   Ctrl+Z Close   Q Quit") }
-    title
 }
 
 priv fn activate_page(mut s: State, page: u64, requests: std.sync.Channel<EventTarget>) {
@@ -343,29 +595,29 @@ priv fn navigate(mut s: State, ev: terminal.Event, requests: std.sync.Channel<Ev
             return true
         }
     }
-    if tui.matches_chord(tui.chord(terminal.KEY_LEFT, 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_LEFT, terminal.MOD_SHIFT), ev) {
+    if pressed(ev, terminal.KEY_LEFT, 0) || pressed(ev, terminal.KEY_LEFT, terminal.MOD_SHIFT) {
         activate_page(mut s, if s.page > 0 { s.page - 1 } else { s.tabs.len() + 1 }, requests)
-    } else if tui.matches_chord(tui.chord(terminal.KEY_RIGHT, 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_RIGHT, terminal.MOD_SHIFT), ev) {
+    } else if pressed(ev, terminal.KEY_RIGHT, 0) || pressed(ev, terminal.KEY_RIGHT, terminal.MOD_SHIFT) {
         activate_page(mut s, (s.page + 1) % (s.tabs.len() + 2), requests)
-    } else if tui.matches_chord(tui.chord('z', terminal.MOD_CTRL), ev) && s.page >= 2 {
+    } else if pressed(ev, 'z', terminal.MOD_CTRL) && s.page >= 2 {
         let _ = s.tabs.try_remove(s.page - 2)
         activate_page(mut s, 0, requests)
-    } else if s.page != 0 && tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+    } else if s.page != 0 && pressed(ev, terminal.KEY_ESCAPE, 0) {
         activate_page(mut s, 0, requests)
-    } else if s.page == 0 && tui.matches_chord(tui.chord('e', 0), ev) { open_events(mut s, requests, 0) }
-    else if s.page == 0 && tui.matches_chord(tui.chord('e', terminal.MOD_SHIFT), ev) { open_events(mut s, requests, terminal.MOD_SHIFT) }
-    else if s.page == 0 && tui.matches_chord(tui.chord('e', terminal.MOD_CTRL), ev) { open_events(mut s, requests, terminal.MOD_CTRL) }
+    } else if s.page == 0 && pressed(ev, 'e', 0) { open_events(mut s, requests, 0) }
+    else if s.page == 0 && pressed(ev, 'e', terminal.MOD_SHIFT) { open_events(mut s, requests, terminal.MOD_SHIFT) }
+    else if s.page == 0 && pressed(ev, 'e', terminal.MOD_CTRL) { open_events(mut s, requests, terminal.MOD_CTRL) }
     else if s.page >= 2 {
         let pos = s.page - 2
-        if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) && s.tabs[pos].cursor > 0 { s.tabs[pos].cursor -= 1 }
-        else if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) && s.tabs[pos].cursor + 1 < s.tabs[pos].lines.len() { s.tabs[pos].cursor += 1 }
+        if pressed(ev, terminal.KEY_UP, 0) && s.tabs[pos].cursor > 0 { s.tabs[pos].cursor -= 1 }
+        else if pressed(ev, terminal.KEY_DOWN, 0) && s.tabs[pos].cursor + 1 < s.tabs[pos].lines.len() { s.tabs[pos].cursor += 1 }
         else { return false }
     } else { return false }
     true
 }
 
 priv fn filter_picker(mut s: State, ev: terminal.Event) -> bool {
-    if tui.matches_chord(tui.chord(terminal.KEY_BACKSPACE, 0), ev) && !s.query.is_empty() {
+    if pressed(ev, terminal.KEY_BACKSPACE, 0) && !s.query.is_empty() {
         s.query = s.query[0..s.query.len() - 1].clone()
     } else if ev is .Key { code, kind, mods, .. } {
         if kind == terminal.KEY_RELEASE || mods != 0 || code < 32 || code > 126 || s.query.len() >= 128 { return false }
@@ -379,29 +631,30 @@ priv fn filter_picker(mut s: State, ev: terminal.Event) -> bool {
     true
 }
 
-priv fn on_key(mut s: State, ev: terminal.Event, requests: std.sync.Channel<Target>, event_requests: std.sync.Channel<EventTarget>, picker_requests: std.sync.Channel<PickerRequest>, shell_commands: std.sync.Channel<ShellInput>, data: [u8]) -> tui.Action {
+priv fn on_key(mut s: State, ev: terminal.Event, requests: std.sync.Channel<Target>, event_requests: std.sync.Channel<EventTarget>, picker_requests: std.sync.Channel<PickerRequest>, shell_commands: std.sync.Channel<ShellInput>, data: [u8]) -> bool {
+    // Returns true when the state changed and a redraw is needed.
     if s.shell {
         if shell_input(ev, data) is .Some(input) {
             if shell_commands.try_send(input.clone()).is_err() { s.notice = "Shell input queue full" }
         }
-        return .None
+        return false
     }
-    if (s.picker.is_none() && tui.matches_chord(tui.chord('q', 0), ev)) || tui.matches_chord(tui.chord('q', terminal.MOD_CTRL), ev) {
+    if (s.picker.is_none() && pressed(ev, 'q', 0)) || pressed(ev, 'q', terminal.MOD_CTRL) {
         s.picker = .None
-        return .Quit
+        return false
     }
     if s.picker.is_some() {
-        if s.switching { return .None }
-        if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) { s.picker = .None }
-        else if tui.matches_chord(tui.chord(terminal.KEY_RIGHT, 0), ev) && s.choice + 1 < s.options.len() { s.choice += 1 }
-        else if tui.matches_chord(tui.chord(terminal.KEY_LEFT, 0), ev) && s.choice > 0 { s.choice -= 1 }
-        else if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) && s.choice + 1 < s.options.len() { s.choice += 1 }
-        else if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) && s.choice > 0 { s.choice -= 1 }
-        else if tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, 0), ev) { s.choice = if s.choice > 10 { s.choice - 10 } else { 0 } }
-        else if tui.matches_chord(tui.chord(terminal.KEY_PAGE_DOWN, 0), ev) && s.options.len() > 0 {
+        if s.switching { return false }
+        if pressed(ev, terminal.KEY_ESCAPE, 0) { s.picker = .None }
+        else if pressed(ev, terminal.KEY_RIGHT, 0) && s.choice + 1 < s.options.len() { s.choice += 1 }
+        else if pressed(ev, terminal.KEY_LEFT, 0) && s.choice > 0 { s.choice -= 1 }
+        else if pressed(ev, terminal.KEY_DOWN, 0) && s.choice + 1 < s.options.len() { s.choice += 1 }
+        else if pressed(ev, terminal.KEY_UP, 0) && s.choice > 0 { s.choice -= 1 }
+        else if pressed(ev, terminal.KEY_PAGE_UP, 0) { s.choice = if s.choice > 10 { s.choice - 10 } else { 0 } }
+        else if pressed(ev, terminal.KEY_PAGE_DOWN, 0) && s.options.len() > 0 {
             s.choice = std.num.min(s.choice + 10, s.options.len() - 1)
         }
-        else if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+        else if pressed(ev, terminal.KEY_ENTER, 0) {
             if s.options.len() == 0 && s.picker == .Some(true) && valid_namespace(s.query) {
                 s.options.push(s.query.clone())
                 s.choice = 0
@@ -420,11 +673,11 @@ priv fn on_key(mut s: State, ev: terminal.Event, requests: std.sync.Channel<Targ
                 }
             }
         }
-        else if !filter_picker(mut s, ev) { return .None }
-        return .Redraw
+        else if !filter_picker(mut s, ev) { return false }
+        return true
     }
-    if tui.matches_chord(tui.chord('l', terminal.MOD_CTRL), ev) || tui.matches_chord(tui.chord('n', 0), ev) || tui.matches_chord(tui.chord('l', 0), ev) {
-        let namespaces = tui.matches_chord(tui.chord('n', 0), ev)
+    if pressed(ev, 'l', terminal.MOD_CTRL) || pressed(ev, 'n', 0) || pressed(ev, 'l', 0) {
+        let namespaces = pressed(ev, 'n', 0)
         s.picker = .Some(namespaces)
         s.notice = ""
         s.picker_generation += 1
@@ -434,46 +687,47 @@ priv fn on_key(mut s: State, ev: terminal.Event, requests: std.sync.Channel<Targ
         s.choices = Vec.new()
         s.query = ""
         s.choice = 0
-        return .Redraw
+        return true
     }
-    if navigate(mut s, ev, event_requests) { return .Redraw }
-    if s.page != 0 { return .None }
-    if tui.matches_chord(tui.chord('t', 0), ev) || tui.matches_chord(tui.chord('f', 0), ev) {
+    if navigate(mut s, ev, event_requests) { return true }
+    if s.page != 0 { return false }
+    if pressed(ev, 't', 0) || pressed(ev, 'f', 0) {
         s.notice = "Pod Metrics API provides CPU and memory only."
-        return .Redraw
+        return true
     }
-    if tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev) {
+    if pressed(ev, terminal.KEY_TAB, 0) || pressed(ev, terminal.KEY_TAB, terminal.MOD_SHIFT) {
         s.log_focus = !s.log_focus
     }
-    else if tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, 0), ev) {
+    else if pressed(ev, terminal.KEY_PAGE_UP, 0) {
         s.back = std.num.min(s.back + 8, s.logs.len())
         if s.back >= s.logs.len() && s.logs.len() > 0 { s.back = s.logs.len() - 1 }
     }
-    else if tui.matches_chord(tui.chord(terminal.KEY_PAGE_DOWN, 0), ev) {
+    else if pressed(ev, terminal.KEY_PAGE_DOWN, 0) {
         s.back = if s.back > 8 { s.back - 8 } else { 0 }
     }
-    else if tui.matches_chord(tui.chord(terminal.KEY_END, 0), ev) { s.back = 0 }
-    else if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) {
+    else if pressed(ev, terminal.KEY_END, 0) { s.back = 0 }
+    else if pressed(ev, terminal.KEY_DOWN, 0) {
         if s.log_focus { if s.back > 0 { s.back -= 1 } } else { select_next(mut s, true) }
     }
-    else if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) {
+    else if pressed(ev, terminal.KEY_UP, 0) {
         if s.log_focus { if s.back + 1 < s.logs.len() { s.back += 1 } } else { select_next(mut s, false) }
     }
-    else if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) { open_pod(mut s, requests) }
-    else if tui.matches_chord(tui.chord('r', 0), ev) && s.rows.len() > 0 {
+    else if pressed(ev, terminal.KEY_ENTER, 0) { open_pod(mut s, requests) }
+    else if pressed(ev, 'r', 0) && s.rows.len() > 0 {
         let i = s.opened ?? s.cursor
         let index = if s.rows[i].pod == s.rows[s.cursor].pod { i } else { s.cursor }
         let row = s.rows[index]
         s.shell = true
         s.shell_title = "${s.scope}/${row.pod}/${row.container}"
+        s.shell_title = safe(move s.shell_title)
         s.shell_lines = Vec.new()
         s.notice = ""
         let _ = shell_commands.try_send(.Start { context: s.context.clone(), scope: s.scope.clone(), row: row.clone(), size: s.size })
     }
-    else if tui.matches_chord(tui.chord('m', 0), ev) { s.memory = true }
-    else if tui.matches_chord(tui.chord('c', 0), ev) { s.memory = false }
-    else { return .None }
-    .Redraw
+    else if pressed(ev, 'm', 0) { s.memory = true }
+    else if pressed(ev, 'c', 0) { s.memory = false }
+    else { return false }
+    true
 }
 
 priv fn find_row(rows: Vec<Row>, old: Row) -> Option<u64> {
@@ -486,6 +740,11 @@ priv fn find_row(rows: Vec<Row>, old: Row) -> Option<u64> {
 }
 
 priv fn refresh(mut s: State, move rows: Vec<Row>, requests: std.sync.Channel<Target>) {
+    for i in 0..rows.len() {
+        rows[i].pod = safe(rows[i].pod.clone())
+        rows[i].container = safe(rows[i].container.clone())
+        rows[i].phase = safe(rows[i].phase.clone())
+    }
     if s.rows.len() > 0 { s.cursor = find_row(rows, s.rows[s.cursor]) ?? 0 }
     if s.opened is .Some(i) {
         s.opened = find_row(rows, s.rows[i])
@@ -512,10 +771,12 @@ priv fn refresh(mut s: State, move rows: Vec<Row>, requests: std.sync.Channel<Ta
     record_history(mut s.history, s.rows)
 }
 
-priv fn update(mut s: State, move msg: Message, requests: std.sync.Channel<Target>, event_requests: std.sync.Channel<EventTarget>) -> tui.Action {
+// Returns true when the message changed visible state.
+priv fn update(mut s: State, move msg: Message, requests: std.sync.Channel<Target>, event_requests: std.sync.Channel<EventTarget>) -> bool {
     match msg {
         .ShellFrame { lines } => {
             s.shell_lines = lines
+            for i in 0..s.shell_lines.len() { s.shell_lines[i] = safe(s.shell_lines[i].clone()) }
         }
         .ShellEnd { success } => {
             s.shell = false
@@ -528,6 +789,7 @@ priv fn update(mut s: State, move msg: Message, requests: std.sync.Channel<Targe
             next.event_generation = s.event_generation + 1
             next.picker_generation = s.picker_generation + 1
             next.memory = s.memory
+            next.repaint = true
             s = next
             select_target(requests, Target { context: "", scope: "", generation: s.generation, pod: "", container: "" })
             select_target(event_requests, EventTarget { context: "", scope: "", generation: 0, uid: "", cluster: false })
@@ -537,9 +799,10 @@ priv fn update(mut s: State, move msg: Message, requests: std.sync.Channel<Targe
             s.notice = "Cannot list pods in selection. Check access."
         }
         .Choices { generation, items } => {
-            if generation != s.picker_generation || s.picker.is_none() || s.switching { return .None }
+            if generation != s.picker_generation || s.picker.is_none() || s.switching { return false }
             s.loading = false
             s.choices = items
+            for i in 0..s.choices.len() { s.choices[i] = safe(s.choices[i].clone()) }
             s.options = filtered(s.choices, s.query)
             s.choice = 0
             if s.query.is_empty() {
@@ -569,16 +832,16 @@ priv fn update(mut s: State, move msg: Message, requests: std.sync.Channel<Targe
             record_history(mut s.history, s.rows)
         }
         .EventLine { generation, text } => {
-            if generation != s.event_generation || s.page < 2 { return .None }
+            if generation != s.event_generation || s.page < 2 { return false }
             add_events(mut s.tabs[s.page - 2], text)
         }
         .EventEnd { generation, status } => {
-            if generation != s.event_generation || s.page < 2 { return .None }
+            if generation != s.event_generation || s.page < 2 { return false }
             s.tabs[s.page - 2].status = status
         }
         .Log { generation, text } => {
-            if generation != s.generation { return .None }
-            s.pending.push(text)
+            if generation != s.generation { return false }
+            s.pending.push(safe(move text))
             let parts = s.pending.split("\n")
             for i in 0..parts.len() - 1 {
                 if parts[i].len() > 16384 { s.logs.push("[Long line truncated]") }
@@ -590,17 +853,32 @@ priv fn update(mut s: State, move msg: Message, requests: std.sync.Channel<Targe
             if s.pending.len() > 16384 { s.pending = "[Long line truncated]" }
         }
         .End { generation } => {
-            if generation != s.generation { return .None }
+            if generation != s.generation { return false }
             s.ended = true
         }
     }
-    .Redraw
+    true
+}
+
+// ---------- the event loop ----------
+
+// Drain queued worker messages, returning whether any changed visible state.
+priv fn drain_inbox(mut s: State, inbox: std.sync.Channel<Message>, requests: std.sync.Channel<Target>, event_requests: std.sync.Channel<EventTarget>, limit: u64) -> bool {
+    let dirty = false
+    let count: u64 = 0
+    while count < limit {
+        let got = inbox.try_recv()
+        let .Ok(msg) = got else { break }
+        if update(mut s, move msg, requests, event_requests) { dirty = true }
+        count += 1
+    }
+    dirty
 }
 
 priv fn session(mut state: State, connection: Connection) -> i32 needs { std.sys.Env, std.sys.Fs, pty.PtySys, std.sys.Process, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } {
-    let config = tui.RunConfig { title: "Kubeblood" }
-    let rt = tui.Runtime.new<Message>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
-    rt.set_ground_follow(true)
+    let host = terminal.Host.open()
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() { return 1 }
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<Message>(32)
@@ -615,17 +893,16 @@ priv fn session(mut state: State, connection: Connection) -> i32 needs { std.sys
     defer std.sync.Channel.release(move requests)
     let waker = wake.waker()
     let kubectl = std.sys.which("kubectl", .BinaryOnly) ?? ""
+    let term = batatui.Terminal { viewport: .Fullscreen }
+    let keys = terminal.input_stream()
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let status = 0
     scope {
         let shell_task = fork { shell_worker(kubectl, shell_commands, inbox.sink(), waker) }
         let picker_worker = fork { manage_connection(connection, picker_requests, inbox.sink(), waker) }
         let event_worker = fork { stream_events( event_requests, inbox.sink(), waker) }
         let worker = fork { stream_logs( requests, inbox.sink(), waker) }
-        let result = tui.run(
-            mut rt, mut state, config, wake, inbox,
-            { mut s, mut v => draw(mut s, mut v) },
-            { mut s, move msg => update(mut s, move msg, requests, event_requests) },
-            { mut s, ev, data => on_key(mut s, ev, requests, event_requests, picker_requests, shell_commands, data) },
-        )
+        status = event_loop(mut state, mut term, mut keys, mut rx, mut host, wake, inbox, requests, event_requests, picker_requests, shell_commands)
         shell_commands.close()
         picker_requests.close()
         event_requests.close()
@@ -635,9 +912,112 @@ priv fn session(mut state: State, connection: Connection) -> i32 needs { std.sys
         picker_worker.join_ok()
         event_worker.join_ok()
         worker.join_ok()
-        result
     }
+    status
 }
+
+// Decode all buffered input into events and dispatch them through on_key,
+// returning whether the session should quit. Called after any wake: a timeout
+// wake carries no new bytes but still flushes a held lone Escape once the
+// decoder's hold window has expired.
+priv fn dispatch_input(mut s: State, mut keys: terminal.InputStream, mut rx: std.bytes.Bytes,
+    requests: std.sync.Channel<Target>, event_requests: std.sync.Channel<EventTarget>,
+    picker_requests: std.sync.Channel<PickerRequest>, shell_commands: std.sync.Channel<ShellInput>,
+    report_first: bool
+) -> bool {
+    let now = std.perf.now_ns()
+    let first = report_first
+    loop {
+        let ev = if first {
+            first = false
+            terminal.decode_host_report(mut keys, rx.view_of(), now)
+        } else {
+            terminal.decode(mut keys, rx.view_of(), now)
+        }
+        if ev is terminal.Event.None { break }
+        let snapshot = rx.view_of()
+        if ev is terminal.Event.Background { light, .. } { s.light = light }
+        if on_key(mut s, ev, requests, event_requests, picker_requests, shell_commands, snapshot) { mark_frame() }
+        if ev is .Key { .. } {
+            if (s.picker.is_none() && pressed(ev, 'q', 0)) || pressed(ev, 'q', terminal.MOD_CTRL) {
+                return true
+            }
+        }
+    }
+    if keys.cursor.needs_compact() { terminal.compact_input(mut keys, mut rx) }
+    false
+}
+
+// The main loop: drain messages, draw a frame, then wait for input or a wake.
+priv fn event_loop(mut s: State, mut term: batatui.Terminal, mut keys: terminal.InputStream, mut rx: std.bytes.Bytes,
+    mut host: terminal.Host, wake: terminal.WakeChannel, inbox: std.sync.Channel<Message>,
+    requests: std.sync.Channel<Target>, event_requests: std.sync.Channel<EventTarget>,
+    picker_requests: std.sync.Channel<PickerRequest>, shell_commands: std.sync.Channel<ShellInput>
+) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, terminal.TermWakeSys } {
+    let quit = false
+    let status: i32 = 0
+    let scratch: [u8; 4096] = [0; 4096]
+    let screen = terminal_rect(host.size())
+    while !quit {
+        if drain_inbox(mut s, inbox, requests, event_requests, 32) { mark_frame() }
+        // Draw the current frame.
+        let ws = host.size()
+        let next_screen = terminal_rect(ws)
+        s.size = shell_size(ws.ws_col.to_u32(), ws.ws_row.to_u32())
+        if s.repaint {
+            // Drop the previous frame so the flush rewrites every cell: a
+            // namespace switch reuses most of the dashboard layout and a sparse
+            // diff would leave the old text scattered across the new one.
+            term.previous = batatui.Buffer.new(next_screen)
+            s.repaint = false
+        }
+        let f = term.frame(next_screen)
+        draw(mut s, mut f)
+        let frame_out = term.flush(move f)
+        if !host.write(std.bytes.of_str(frame_out).view_of()) {
+            status = 1
+            break
+        }
+        if next_screen != screen {
+            // Full-screen change: batatui diffs, but a resize needs a clear repaint.
+            screen = next_screen
+        }
+        // Wait for input, a worker wake, a resize, or a pending-key timeout: a
+        // lone Escape is held by the decoder for a short disambiguation window
+        // and only flushes when the loop wakes again after that deadline.
+        host.sync_input_deadline(keys.deadline)
+        let wait_dl = keys.wait_deadline(0)
+        let now = std.perf.now_ns()
+        let ns: i64 = if wait_dl == 0 { -1i64 } else if wait_dl <= now { 0i64 } else { (wait_dl - now).to_i64() }
+        let ready = wake.wait_host(mut host, -1, ns)
+        if ready < 0 { break }
+        if (ready & terminal.WAIT_RESIZE) != 0 || (ready & terminal.WAIT_RESUMED) != 0 { continue }
+        let report_first = false
+        if (ready & terminal.WAIT_INPUT) != 0 {
+            let read_now = std.perf.now_ns()
+            let dl = if read_now == 0 { 1u64 } else { read_now }
+            let n = host.read(dl, mut scratch)
+            if n < 0 { status = 1; break }
+            if n > 0 {
+                rx.push_bytes(scratch[0..n.to_u64()])
+                report_first = host.last_read_was_report()
+            }
+        }
+        if dispatch_input(mut s, mut keys, mut rx, requests, event_requests, picker_requests, shell_commands, report_first) {
+            quit = true
+            break
+        }
+    }
+    status
+}
+
+priv fn terminal_rect(ws: terminal.Winsize) -> batatui.Rect {
+    batatui.rect(0, 0, ws.ws_col.to_u64(), ws.ws_row.to_u64())
+}
+
+// Redraw marker: the loop repaints every iteration, so this no-op just keeps
+// the redraw points at call sites self-documenting.
+priv fn mark_frame() { () }
 
 priv fn initial(connection: Connection) -> State {
     let list = connection.inventory
@@ -645,7 +1025,8 @@ priv fn initial(connection: Connection) -> State {
         scope: connection.scope.clone(), context: connection.context.clone(), rows: list.rows.clone(), version: list.version.clone(), metrics: Map.new(), metrics_status: "pending", metrics_calls: 0, metrics_failures: 0, refresh_failures: 0,
         cursor: 0, opened: .None, generation: 0, memory: false,
         logs: Vec.new(), pending: "", ended: false, tabs: Vec.new(), page: 0, event_generation: 0, log_focus: false, shell: false, shell_title: "", shell_lines: Vec.new(), size: pty.WinSize { rows: 20, cols: 78 }, notice: "",
-        picker: .None, picker_generation: 0, loading: false, switching: false, options: Vec.new(), choices: Vec.new(), query: "", choice: 0, history: Map.new(), back: 0, now: std.time.Timestamp { ns: 0 }
+        picker: .None, picker_generation: 0, loading: false, switching: false, options: Vec.new(), choices: Vec.new(), query: "", choice: 0, history: Map.new(), back: 0, now: std.time.Timestamp { ns: 0 },
+        repaint: false, light: false
     }
 }
 
@@ -664,14 +1045,14 @@ test "late log messages cannot leak into a new selection" {
         scope: "demo", context: "test", rows: Vec.new(), version: "", metrics: Map.new(), metrics_status: "pending", metrics_calls: 0, metrics_failures: 0, refresh_failures: 0, cursor: 0, opened: .None,
         generation: 2, memory: false, logs: Vec.new(), pending: "", ended: false,
         tabs: Vec.new(), page: 0, event_generation: 0, log_focus: false, shell: false, shell_title: "", shell_lines: Vec.new(), size: pty.WinSize { rows: 20, cols: 78 }, notice: "", picker: .None, picker_generation: 0, loading: false, switching: false, options: Vec.new(), choices: Vec.new(), query: "",
-        choice: 0, history: Map.new(), back: 0, now: std.time.Timestamp { ns: 0 }
+        choice: 0, history: Map.new(), back: 0, now: std.time.Timestamp { ns: 0 }, repaint: false, light: false
     }
-    let _ = update(mut state, .Log { generation: 1, text: "old\n" }, channel, events)
-    let _ = update(mut state, .End { generation: 1 }, channel, events)
+    assert !update(mut state, .Log { generation: 1, text: "old\n" }, channel, events)
+    assert !update(mut state, .End { generation: 1 }, channel, events)
     assert !state.ended
     assert state.logs.len() == 0
-    let _ = update(mut state, .Log { generation: 2, text: "new" }, channel, events)
-    let _ = update(mut state, .Log { generation: 2, text: " line\n" }, channel, events)
+    assert update(mut state, .Log { generation: 2, text: "new" }, channel, events)
+    assert update(mut state, .Log { generation: 2, text: " line\n" }, channel, events)
     assert state.logs.len() == 1
     assert state.logs[0] == "new line"
 }

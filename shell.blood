@@ -42,8 +42,59 @@ priv fn key_event(code: u32, mods: u8) -> vt.KeyEvent {
     }
 }
 
+// Match a key press against a chord: a Unicode scalar or `KEY_*` code plus
+// modifier bits. Lock bits (CapsLock/NumLock) are ignored. Unmodified ASCII
+// letters match case-sensitively, `MOD_SHIFT` letters also match legacy
+// unmodified uppercase (and vice versa), and Ctrl/Alt chords fall back to the
+// event's unmodified `key` code because control bytes arrive as C0 codes.
+priv const KEY_MOD_MASK: u8 = 0x3fu8
+
+priv fn lower_ascii(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn chord_code_match(want: u32, code: u32, key: u32, mods: u8) -> bool {
+    if lower_ascii(code) == lower_ascii(want) { return true }
+    if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0 {
+        if key != 0 && lower_ascii(key) == lower_ascii(want) { return true }
+    }
+    false
+}
+
+// Render-safe copy of untrusted text (pod names, log/event lines, shell
+// output): strips terminal escape sequences and other terminal hazards so a
+// hostile cluster payload cannot inject ANSI into the dashboard. Clean strings
+// pass through untouched; only hazardous ones pay for a copy.
+pub fn safe(move text: str) -> str {
+    if !terminal.has_term_hazard(text) { return text }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    terminal.push_sanitized(mut out, text, true)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn pressed(ev: terminal.Event, code: u32, mods: u8) -> bool {
+    if ev is .Key { code: got, mods: got_mods, kind, key, .. } {
+        if kind == terminal.KEY_RELEASE { return false }
+        let m = got_mods & KEY_MOD_MASK
+        let want_mods = mods & KEY_MOD_MASK
+        if !chord_code_match(code, got, key, m) { return false }
+        let want_upper = code >= 'A' && code <= 'Z'
+        let want_lower = code >= 'a' && code <= 'z'
+        if want_mods == 0 && (want_upper || want_lower) {
+            if want_lower { return m == 0 && got == code }
+            return (m == 0 && got == code) || m == terminal.MOD_SHIFT
+        }
+        if want_mods == terminal.MOD_SHIFT && (want_upper || want_lower) && m == 0 {
+            return got >= 'A' && got <= 'Z'
+        }
+        m == want_mods
+    } else {
+        false
+    }
+}
+
 pub fn shell_input(ev: terminal.Event, data: [u8]) -> Option<ShellInput> {
-    if tui.matches_chord(tui.chord('z', terminal.MOD_CTRL), ev) { return .Some(.Stop) }
+    if pressed(ev, 'z', terminal.MOD_CTRL) { return .Some(.Stop) }
     if ev is .Key { code, mods, kind, .. } {
         if kind == terminal.KEY_RELEASE { return .None }
         return .Some(.Key { key: key_event(code, mods) })
@@ -156,4 +207,12 @@ pub fn shell_worker(program: str, input: std.sync.Channel<ShellInput>,
             let _ = wake.wake()
         }
     }
+}
+
+test "safe strips terminal hazards from untrusted text" {
+    assert safe("plain pod name") == "plain pod name"
+    assert safe("\u{1b}[31mred\u{1b}[0m") == "red"
+    assert safe("\u{1b}]0;title\u{07}body") == "body"
+    assert safe("tab\tkeeps\tcontent") == "tab keeps content"
+    assert safe("line\nbreak stays") == "line\nbreak stays"
 }
