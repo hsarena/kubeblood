@@ -28,7 +28,7 @@ Kubeblood uses the current kubeconfig context and its configured namespace, fall
 | e / Shift+e / Ctrl+e | Watch events for the selected pod, current namespace or cluster. |
 | ← / → or Alt+1…9 | Switch tabs. Pods and Debug occupy the first two tabs. |
 | Ctrl+z / Esc | Close an event tab or return to Pods. Esc also cancels a picker. |
-| PgUp / PgDn / End | Browse the retained log tail or resume following. |
+| Mouse wheel / PgUp / PgDn / End | Browse the retained log tail or resume following. |
 | n / l / Ctrl+l | Open the centered namespace or context picker. Type to filter, then press Enter. |
 | r | Open an interactive `/bin/sh` in the selected container. Type `exit` or press Ctrl+Z to return. |
 | q / Ctrl+q | Quit. In a picker, plain q is search text. |
