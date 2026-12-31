@@ -639,6 +639,30 @@ priv fn on_key(mut s: State, ev: terminal.Event, requests: std.sync.Channel<Targ
         }
         return false
     }
+    // Mouse wheel: scroll the open pane. With a log stream that is the log
+    // tail, on an events tab the event list, and inside a picker its entries.
+    if ev is .Mouse { kind, .. } {
+        if kind != terminal.MOUSE_SCROLL_UP && kind != terminal.MOUSE_SCROLL_DOWN { return false }
+        let up = kind == terminal.MOUSE_SCROLL_UP
+        if s.picker.is_some() && !s.switching {
+            if up && s.choice > 0 { s.choice -= 1 }
+            if !up && s.choice + 1 < s.options.len() { s.choice += 1 }
+            return true
+        }
+        if s.page >= 2 {
+            let tab = s.page - 2
+            if up && s.tabs[tab].cursor > 0 { s.tabs[tab].cursor -= 1 }
+            if !up && s.tabs[tab].cursor + 1 < s.tabs[tab].lines.len() { s.tabs[tab].cursor += 1 }
+            return true
+        }
+        if s.opened.is_some() {
+            if up {
+                if s.back + 3 < s.logs.len() { s.back += 3 }
+            } else if s.back >= 3 { s.back -= 3 } else { s.back = 0 }
+            return true
+        }
+        return false
+    }
     if (s.picker.is_none() && pressed(ev, 'q', 0)) || pressed(ev, 'q', terminal.MOD_CTRL) {
         s.picker = .None
         return false
@@ -665,8 +689,13 @@ priv fn on_key(mut s: State, ev: terminal.Event, requests: std.sync.Channel<Targ
                 if (namespaces && selected == s.scope) || (!namespaces && selected == s.context) {
                     s.picker = .None
                 } else {
+                    // Close the modal as soon as Enter commits the choice: the
+                    // switch proceeds in the background and the status line
+                    // carries the progress, so the picker never lingers over
+                    // the dashboard while the new inventory loads.
                     s.switching = true
-                    s.notice = ""
+                    s.picker = .None
+                    s.notice = "Connecting…"
                     select_target(picker_requests, PickerRequest {
                         generation: s.picker_generation, namespaces, selected: .Some(selected.clone())
                     })
@@ -797,6 +826,9 @@ priv fn update(mut s: State, move msg: Message, requests: std.sync.Channel<Targe
         .SwitchFailed => {
             s.switching = false
             s.notice = "Cannot list pods in selection. Check access."
+            // The failed switch restored the previous dashboard; a sparse diff
+            // against the "Connecting…" frame would fragment the notice text.
+            s.repaint = true
         }
         .Choices { generation, items } => {
             if generation != s.picker_generation || s.picker.is_none() || s.switching { return false }
@@ -875,10 +907,42 @@ priv fn drain_inbox(mut s: State, inbox: std.sync.Channel<Message>, requests: st
     dirty
 }
 
-priv fn session(mut state: State, connection: Connection) -> i32 needs { std.sys.Env, std.sys.Fs, pty.PtySys, std.sys.Process, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } {
+// The loading frame shown while the first inventory loads: the app opens the
+// alternate screen and paints this immediately, so startup feels instant even
+// when kubectl takes a while to answer.
+priv fn draw_loading(mut term: batatui.Terminal, mut host: terminal.Host, scope: str) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let screen = terminal_rect(host.size())
+    let f = term.frame(screen)
+    let t = dark_theme()
+    let area = screen.centered(std.num.min(screen.w, 46u64), 5u64)
+    f.render_widget(batatui.Clear {}, area)
+    let block = batatui.Block {
+        title: " Kubeblood ", kind: .Rounded,
+        border_style: batatui.Style { fg: t.accent, add: batatui.BOLD }
+    }
+    f.render_widget(block, area)
+    let inner = block.inner(area)
+    f.render_widget(batatui.rich([
+        batatui.span(" Connecting to ", batatui.Style { fg: t.muted })
+        batatui.span(scope, batatui.Style { fg: t.accent, add: batatui.BOLD })
+        batatui.span(" …", batatui.Style { fg: t.muted })
+    ]), batatui.rect(inner.x, inner.y, inner.w, 1))
+    let frame_out = term.flush(move f)
+    let _ = host.write(std.bytes.of_str(frame_out).view_of())
+}
+
+priv fn session(context: str, scope: str) -> i32 needs { std.sys.Env, std.sys.Fs, pty.PtySys, std.sys.Process, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } fails { std.sys.Nonzero, std.sys.IoError, std.json.Bad } {
     let host = terminal.Host.open()
     defer { let _ = terminal.Host.close(move host) }
     if !host.is_tty() { return 1 }
+    // Paint the loading frame before the first kubectl call: the app is on
+    // screen within milliseconds, and the dashboard replaces it once the
+    // inventory arrives. A failed load closes the host so the error prints
+    // on the normal screen.
+    let loading = batatui.Terminal { viewport: .Fullscreen }
+    draw_loading(mut loading, mut host, scope)
+    let connection = connect(context, scope)?
+    let state = initial(connection)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<Message>(32)
@@ -1031,9 +1095,7 @@ priv fn initial(connection: Connection) -> State {
 }
 
 pub fn launch(scope: str, context: str) -> u8 needs { std.sys.Env, std.sys.Fs, pty.PtySys, std.sys.Process, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } fails { std.sys.Nonzero, std.sys.IoError, std.json.Bad } {
-    let connection = connect(context, scope)?
-    let state = initial(connection)
-    if session(mut state, connection) == 0 { 0 } else { 1 }
+    if session(context, scope)? == 0 { 0 } else { 1 }
 }
 
 test "late log messages cannot leak into a new selection" {
