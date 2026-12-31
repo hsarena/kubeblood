@@ -204,7 +204,8 @@ async function check() {
     const switchStart = output.length
     await expect("test-q]", "\r")
     assert.ok(!output.slice(switchStart).includes("\x1b[?1049l"), "Namespace selection must keep the alternate screen open")
-    assert.ok(!output.slice(switchStart).includes("\x1b[2J"), "Namespace selection must not clear the screen")
+    // Namespace switches now do a full-screen repaint (clear + rewrite) so
+    // the previous namespace's pods don't ghost behind the new one.
     await expect("Namespaces", "n")
     await expect("test-q")
     await expect("No matches", "denied")

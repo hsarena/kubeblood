@@ -746,6 +746,9 @@ priv fn on_key(mut s: State, ev: terminal.Event, requests: std.sync.Channel<Targ
         let i = s.opened ?? s.cursor
         let index = if s.rows[i].pod == s.rows[s.cursor].pod { i } else { s.cursor }
         let row = s.rows[index]
+        // The shell page replaces the whole dashboard; repaint from a blank
+        // screen so no dashboard cell survives under the shell frame.
+        s.repaint = true
         s.shell = true
         s.shell_title = "${s.scope}/${row.pod}/${row.container}"
         s.shell_title = safe(move s.shell_title)
@@ -808,6 +811,9 @@ priv fn update(mut s: State, move msg: Message, requests: std.sync.Channel<Targe
             for i in 0..s.shell_lines.len() { s.shell_lines[i] = safe(s.shell_lines[i].clone()) }
         }
         .ShellEnd { success } => {
+            // Repaint on close: the shell rendered text the dashboard's diff
+            // never tracked, so a sparse diff would leave shell remnants.
+            s.repaint = true
             s.shell = false
             s.shell_lines = Vec.new()
             if !success { s.notice = "Shell failed. Check exec permission and /bin/sh." }
@@ -1029,10 +1035,11 @@ priv fn event_loop(mut s: State, mut term: batatui.Terminal, mut keys: terminal.
         let next_screen = terminal_rect(ws)
         s.size = shell_size(ws.ws_col.to_u32(), ws.ws_row.to_u32())
         if s.repaint {
-            // Drop the previous frame so the flush rewrites every cell: a
-            // namespace switch reuses most of the dashboard layout and a sparse
-            // diff would leave the old text scattered across the new one.
-            term.previous = batatui.Buffer.new(next_screen)
+            // Mark the real screen as unknown so the flush clears and rewrites
+            // every cell. A blank same-size buffer would not: its cells match
+            // the blank cells of the new frame, the diff skips those, and the
+            // previous page's text stays painted behind the new one.
+            term.previous = batatui.Buffer { area: batatui.Rect {}, cells: [] }
             s.repaint = false
         }
         let f = term.frame(next_screen)
