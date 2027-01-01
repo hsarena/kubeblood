@@ -217,7 +217,7 @@ async function check() {
     await expect("123456n", "\r")
     await expect("tick-app")
     await expect("4Mi", "m")
-    await expect("█", "", 25000)
+    await expect("•", "", 25000)
     assert.ok(requests.filter(url => url.pathname.startsWith("/apis/metrics")).length >= 2)
     await expect("tick-sidecar", "\r")
     await expect("Events [web]", "e")
