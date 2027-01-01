@@ -24,8 +24,8 @@ jobs:
         run: |
           blood pkg fetch
           blood check
-          blood lint
+          blood lint kubeblood
           blood test
-          blood build
+          make kb
       - name: Exercise the terminal with a loopback API
         run: node tests/terminal.cjs

@@ -1,0 +1,122 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            asset: kb-darwin-arm64
+            target: aarch64-apple-darwin
+            toolchain: blood-0.0.27-macos-arm64.tar.gz
+            sha256: cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a
+            windows: false
+          - os: macos-latest
+            asset: kb-darwin-amd64
+            target: x86_64-apple-darwin
+            toolchain: blood-0.0.27-macos-arm64.tar.gz
+            sha256: cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a
+            windows: false
+          - os: ubuntu-24.04
+            asset: kb-linux-amd64
+            target: ""
+            toolchain: blood-0.0.27-linux-x86_64.tar.gz
+            sha256: cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
+            windows: false
+          - os: ubuntu-24.04-arm
+            asset: kb-linux-arm64
+            target: ""
+            toolchain: blood-0.0.27-linux-arm64.tar.gz
+            sha256: ad4bcbe4fe12e65ca046b0d20f3ee0da6071c7149c9a466cf1626da9133971a8
+            windows: false
+          - os: windows-latest
+            asset: kb-windows-amd64.exe
+            target: ""
+            toolchain: blood-0.0.27-windows-x86_64.zip
+            sha256: 38552892462cdf22eb3e1cf50a91ad9946105e298c2b87b2864ae0acc6eb0051
+            windows: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Fetch and verify Blood
+        if: ${{ !matrix.windows }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.0.27 -R anomalyco/blood -p "${{ matrix.toolchain }}" -D "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            echo "${{ matrix.sha256 }}  ${{ matrix.toolchain }}" | shasum -a 256 -c -
+          else
+            echo "${{ matrix.sha256 }}  ${{ matrix.toolchain }}" | sha256sum -c -
+          fi
+          mkdir blood-toolchain
+          tar -xzf "${{ matrix.toolchain }}" -C blood-toolchain
+          echo "$RUNNER_TEMP/blood-toolchain" >> "$GITHUB_PATH"
+      - name: Fetch and verify Blood (Windows)
+        if: ${{ matrix.windows }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.0.27 -R anomalyco/blood -p "${{ matrix.toolchain }}" -D $env:RUNNER_TEMP
+          $hash = (Get-FileHash "$env:RUNNER_TEMP/${{ matrix.toolchain }}" -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne "${{ matrix.sha256 }}") { throw "Blood toolchain checksum mismatch" }
+          $dest = "$env:RUNNER_TEMP/blood-toolchain"
+          New-Item -ItemType Directory -Force $dest | Out-Null
+          Expand-Archive "$env:RUNNER_TEMP/${{ matrix.toolchain }}" -DestinationPath $dest
+          $exe = Get-ChildItem -Recurse $dest -Filter blood.exe | Select-Object -First 1
+          $exe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append
+      - name: Build kb
+        shell: bash
+        run: |
+          mkdir -p staging
+          blood pkg fetch
+          if [ -n "${{ matrix.target }}" ]; then
+            blood build --target "${{ matrix.target }}" -o "staging/${{ matrix.asset }}"
+          else
+            blood build -o "staging/${{ matrix.asset }}"
+          fi
+          ls -lh staging
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: staging/${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        shell: bash
+        run: |
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum kb-* > SHA256SUMS.txt
+          else
+            shasum -a 256 kb-* > SHA256SUMS.txt
+          fi
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/kb-*
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
+          fail_on_unmatched_files: true
