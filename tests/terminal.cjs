@@ -80,7 +80,11 @@ const server = http.createServer((request, response) => {
   }
   if (route === "/api/v1/namespaces/demo/pods") {
     if (url.searchParams.has("watch")) return stream(response)
-    return send({ metadata: version, items: [pod] })
+    // Several pods: switching away must leave no ghost rows from the extras.
+    const extras = Array.from({ length: 6 }, (_, i) => ({
+      ...pod, metadata: { ...metadata, name: "web-" + (i + 2), uid: "web-" + (i + 2) + "-uid" }
+    }))
+    return send({ metadata: version, items: [pod, ...extras] })
   }
   if (route === "/api/v1") {
     return send({
@@ -135,6 +139,49 @@ while True:
         os.write(1 if source==fd else fd,data)
 `
 
+// Render an ANSI byte stream into a fixed-size text grid so assertions can
+// check final on-screen state rather than which bytes were ever emitted. A
+// sparse diff writes the same tokens a full repaint does, so raw-byte checks
+// can't catch "ghost" text left over from a previous page.
+function renderScreen(bytes, rows = 32, cols = 110) {
+  const grid = Array.from({ length: rows }, () => Array(cols).fill(" "))
+  let cx = 0, cy = 0
+  for (let i = 0; i < bytes.length;) {
+    const ch = bytes[i]
+    if (ch === "\x1b") {
+      const rest = bytes.slice(i)
+      const csi = rest.match(/^\x1b\[([0-?]*[ -/]*)([@-~])/)
+      if (csi) {
+        const params = csi[1], cmd = csi[2]
+        if (cmd === "H" || cmd === "f") {
+          const p = params.split(";")
+          cy = Math.max(0, (parseInt(p[0] || "1", 10) || 1) - 1)
+          cx = Math.max(0, (parseInt(p[1] || "1", 10) || 1) - 1)
+        } else if (cmd === "J" && (params === "2" || params === "3")) {
+          for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) grid[y][x] = " "
+        } else if (cmd === "K") {
+          for (let x = cx; x < cols; x++) grid[cy][x] = " "
+        }
+        i += csi[0].length
+        continue
+      }
+      const osc = rest.match(/^\x1b\][^\x07]*(?:\x07|\x1b\\)/)
+      if (osc) { i += osc[0].length; continue }
+      i += 2
+      continue
+    }
+    if (ch === "\r") cx = 0
+    else if (ch === "\n") cy++
+    else if (ch >= " ") {
+      if (cy < rows && cx < cols) grid[cy][cx] = ch
+      cx++
+      if (cx >= cols) { cx = 0; cy++ }
+    }
+    i++
+  }
+  return grid.map(r => r.join("").replace(/ +$/, "")).join("\n")
+}
+
 async function check() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "kubeblood-test-"))
   const config = path.join(root, "config")
@@ -148,8 +195,9 @@ async function check() {
   const child = spawn("python3", ["-c", terminal], { env })
   const finished = new Promise(resolve => child.on("exit", resolve))
   let output = ""
-  child.stdout.on("data", chunk => { output += chunk })
-  child.stderr.on("data", chunk => { output += chunk })
+  let full = ""
+  child.stdout.on("data", chunk => { output += chunk; full += chunk })
+  child.stderr.on("data", chunk => { output += chunk; full += chunk })
 
   async function expect(token, key = "", timeout = 12000) {
     const start = key ? output.length : 0
@@ -203,6 +251,20 @@ async function check() {
     await delay(120)
     const switchStart = output.length
     await expect("test-q]", "\r")
+    // Regression: after switching namespaces the previous namespace's pod row
+    // must not ghost onto the new page. Render the entire stream from app
+    // start (a real terminal carries its full history forward), so surplus
+    // rows from the previous namespace that the new page left blank would
+    // remain visible here.
+    await delay(150)
+    const switched = renderScreen(full)
+    assert.ok(switched.includes("worker"), "switched namespace must show its own pod")
+    // Pod names render right-aligned in a 26-column cell; check that exact
+    // position rather than a substring, so the old "web" row can't masquerade.
+    assert.ok(!switched.includes("                    web "), "old pod 'web' must not ghost onto the new page")
+    for (let i = 2; i <= 7; i++) {
+      assert.ok(!switched.includes("web-" + i), `old namespace pod web-${i} must not ghost onto the new page`)
+    }
     assert.ok(!output.slice(switchStart).includes("\x1b[?1049l"), "Namespace selection must keep the alternate screen open")
     // Namespace switches now do a full-screen repaint (clear + rewrite) so
     // the previous namespace's pods don't ghost behind the new one.
